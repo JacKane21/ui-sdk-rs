@@ -1,0 +1,557 @@
+use std::collections::HashSet;
+use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rune::{Cx, El, TextEdit, col, row, text};
+use rune_kit::{ButtonVariant, Kit, root};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+use ui_sdk::{
+    AgentBridge, AgentPolicy, AgentServer, AgentServerConfig, AgentStep, Autocomplete, ChangeSource, Collapsible, ConfirmController, ConfirmRequest, Dialog, DialogButton, Menu, MenuActionItem, Meter,
+    NumberInput, OptionItem, Orientation, OtpInput, Popover, Progress, Query, REDACTED, RadioGroup, RadioOption, Registry, SegmentedControl, Select, Switch, TabItem, Tabs, ToastMessage, ToastQueue,
+    ToggleGroup, ToggleOption, VirtualList, WorkAction, allow_all,
+};
+use ui_sdk_rune::{
+    ButtonModel, CaptureOptions, CheckboxModel, OffscreenCapturer, PasswordFieldModel, RuneAgentBridge, RuneBridgeError, TextFieldModel, ToggleChipsLook, UiThreadDispatcher, autocomplete, button,
+    checkbox, collapsible, confirm_dialog, dialog, field, menu, meter, number_input, otp_input, password_input, popover, progress, radio_group, render_view_png, scroll_area, segmented_control,
+    select, separator, switch, tabs, text_input, toast_region, toggle_chips, tooltip, virtual_list, work_button,
+};
+
+#[derive(Clone)]
+struct HarnessState {
+    theme: SegmentedControl,
+    tabs_model: Tabs,
+    item: TextFieldModel,
+    item_edit: TextEdit,
+    password: PasswordFieldModel,
+    password_edit: TextEdit,
+    otp: OtpInput,
+    price: NumberInput,
+    store: Select,
+    ac: Autocomplete,
+    ac_edit: TextEdit,
+    auto_buy: CheckboxModel,
+    alerts_sw: Switch,
+    delivery: RadioGroup,
+    chips: ToggleGroup,
+    disc: Collapsible,
+    disc_child: Switch,
+    more_menu: Menu,
+    info_pop: Popover,
+    notes_dlg: Dialog,
+    readiness: Meter,
+    sync_prog: Progress,
+    toasts: ToastQueue,
+    stock: WorkAction,
+    buy_btn: ButtonModel,
+    confirm: ConfirmController,
+    feed: VirtualList,
+}
+
+fn harness_view(state: &HarnessState, _cx: &mut Cx<HarnessState>) -> El {
+    let dark = state.theme.value().as_deref() != Some("light");
+    let kit = Kit::neutral(dark);
+    let mut overlays = Vec::new();
+
+    let pop_trigger = rune_kit::Button::new("Details").variant(ButtonVariant::Outline).build(&kit);
+    let inner_body = col()
+        .w_full()
+        .gap(8.0)
+        .child(text("ui-sdk-rune Integration View").font(kit.ty.body_medium).color(kit.c.text_base))
+        .child(segmented_control::<HarnessState>(&state.theme, &kit))
+        .child(tabs::<HarnessState>(&state.tabs_model, &kit, |active, k| {
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(text(format!("Active tab: {active}")).font(k.ty.small).color(k.c.text_muted))
+                .child(text_input(&state.item, &state.item_edit, k, |s: &mut HarnessState| &mut s.item_edit))
+                .child(password_input(&state.password, &state.password_edit, k, |s: &mut HarnessState| &mut s.password_edit))
+                .child(otp_input::<HarnessState>(&state.otp, k))
+                .child(number_input::<HarnessState>(&state.price, k))
+                .child(select::<HarnessState>(&state.store, k, &mut overlays))
+                .child(autocomplete(&state.ac, &state.ac_edit, k, &mut overlays, |s: &mut HarnessState| &mut s.ac_edit))
+                .child(checkbox::<HarnessState>(&state.auto_buy, k))
+                .child(switch::<HarnessState>(&state.alerts_sw, k))
+                .child(radio_group::<HarnessState>(&state.delivery, k))
+                .child(toggle_chips::<HarnessState>(&state.chips, k, ToggleChipsLook::Pills))
+                .child(separator(Some("or"), false, k))
+                .child(meter(&state.readiness, k))
+                .child(progress(&state.sync_prog, k))
+                .child(field("Custom field", Some("Helper note"), None, text("Readout").font(k.ty.ui).color(k.c.text_base), k))
+                .child(collapsible::<HarnessState>(&state.disc, k, |ik| switch::<HarnessState>(&state.disc_child, ik)))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(work_button::<HarnessState>(&state.stock, k, ButtonVariant::Neutral, |_, _| {}))
+                        .child(tooltip(
+                            "buy-tip",
+                            "Confirm gated",
+                            button::<HarnessState>(&state.buy_btn, k, ButtonVariant::Contrast),
+                            false,
+                            k,
+                            &mut overlays,
+                        ))
+                        .child(menu::<HarnessState>(&state.more_menu, k, &mut overlays, None))
+                        .child(popover::<HarnessState>(&state.info_pop, k, &mut overlays, pop_trigger, |pk| {
+                            text("Popover body").font(pk.ty.small).color(pk.c.text_muted)
+                        })),
+                )
+                .child(virtual_list::<HarnessState>(&state.feed, k, 24.0, |idx, vk| {
+                    row().px(8.0).center_y().child(text(format!("Row #{idx}")).font(vk.ty.small).color(vk.c.text_base))
+                }))
+        }));
+
+    let body = col().w_full().h_full().fill(kit.c.page).padding(16.0).child(scroll_area("main-scroll", "Main content", inner_body));
+
+    dialog::<HarnessState>(&state.notes_dlg, &kit, &mut overlays, |k| text("Dialog content").font(k.ty.ui).color(k.c.text_muted));
+    confirm_dialog::<HarnessState>(&state.confirm, &kit, &mut overlays);
+    toast_region::<HarnessState>(&state.toasts, &kit, &mut overlays);
+    root(body, overlays)
+}
+
+fn build_harness(registry: &Registry) -> (HarnessState, Vec<ui_sdk::ComponentHandle>) {
+    let theme = SegmentedControl::new("theme", "Theme", vec![OptionItem::new("light", "Light"), OptionItem::new("dark", "Dark")], Some("dark".to_owned()));
+    let tabs_model = Tabs::new(
+        "tabs",
+        "View tabs",
+        vec![TabItem::new("main", "Main"), TabItem::new("logs", "Logs").disabled(true), TabItem::new("extra", "Extra")],
+        Some("main".to_owned()),
+    )
+    .with_orientation(Orientation::Horizontal);
+    let item = TextFieldModel::new("item", "Item name").with_value("Monitor");
+    let password = PasswordFieldModel::new("password", "Account password");
+    let otp = OtpInput::new("otp", "Verification code", 6);
+    let price = NumberInput::new("price", "Target budget").with_min(1.0).with_max(1000.0).with_step(10.0).with_value(Some(399.0));
+    let store = Select::new(
+        "store",
+        "Provider picker",
+        vec![OptionItem::new("alpha", "Alpha"), OptionItem::new("beta", "Beta"), OptionItem::new("gamma", "Gamma")],
+    )
+    .with_value(Some("alpha".to_owned()));
+    let ac = Autocomplete::new("category", "Category", vec![OptionItem::new("display", "Display"), OptionItem::new("audio", "Audio")], false);
+    let auto_buy = CheckboxModel::new("auto-sync", "Auto-sync enabled", false);
+    let alerts_sw = Switch::new("alerts", "Live alerts", false);
+    let delivery = RadioGroup::new(
+        "delivery",
+        "Delivery option",
+        vec![
+            RadioOption::new("ship", "Shipping").with_description("2 days"),
+            RadioOption::new("pickup", "Pickup").with_description("Same day"),
+        ],
+        Some("ship".to_owned()),
+    );
+    let chips = ToggleGroup::new(
+        "chips",
+        "Filters",
+        vec![ToggleOption::new("new", "New").with_hint("strict"), ToggleOption::new("sale", "On sale")],
+        true,
+    );
+    let disc = Collapsible::new("advanced", "Advanced settings", false);
+    let disc_child = Switch::new("verbose", "Verbose trace", false);
+    let more_menu = Menu::new(
+        "more",
+        "More actions",
+        vec![
+            MenuActionItem::new("refresh", "Refresh"),
+            MenuActionItem::new("purge", "Purge cache")
+                .danger(true)
+                .with_policy(AgentPolicy::new().with_confirm("Purge local cache")),
+        ],
+    );
+    let info_pop = Popover::new("info", "Info popover").with_title("Details");
+    let notes_dlg = Dialog::new("notes", "Edit notes")
+        .with_description("Workspace notes")
+        .with_button(DialogButton::new("Close").closes_dialog(true))
+        .with_button(DialogButton::new("Save").primary(true).closes_dialog(true));
+    let readiness = Meter::new("readiness", "Readiness", 0.6).with_words("Warming up");
+    let sync_prog = Progress::new("sync", "Sync progress", Some(0.5)).with_show_value(true);
+    let toasts = ToastQueue::new("toasts", "Notifications");
+    let stock = WorkAction::new("run-check", "Run check").on_press(|_| Ok(json!("healthy")));
+    let confirm = ConfirmController::new("confirm").with_label("Confirm action");
+    let confirm_clone = confirm.clone();
+    let buy_btn = ButtonModel::new("submit-action", "Submit test action")
+        .with_policy(AgentPolicy::new().with_confirm("Confirm test action"))
+        .on_press(move |_| {
+            let _rx = confirm_clone.ask(ConfirmRequest::new("Confirm test action", "Confirm").with_description("Proceed?"));
+            Ok(json!(true))
+        });
+    let feed = VirtualList::new("feed", "Activity items", 24.0, 200, 120.0, 2);
+
+    let disc_handle = disc.register(registry);
+    let disc_child_handle = disc_child.register_child(registry, disc_handle.r#ref());
+
+    let handles = vec![
+        theme.register(registry),
+        tabs_model.register(registry),
+        item.register(registry),
+        password.register(registry),
+        otp.register(registry),
+        price.register(registry),
+        store.register(registry),
+        ac.register(registry),
+        auto_buy.register(registry),
+        alerts_sw.register(registry),
+        delivery.register(registry),
+        chips.register(registry),
+        disc_handle,
+        disc_child_handle,
+        more_menu.register(registry),
+        info_pop.register(registry),
+        notes_dlg.register(registry),
+        readiness.register(registry),
+        sync_prog.register(registry),
+        toasts.register(registry),
+        stock.register(registry),
+        buy_btn.register(registry),
+        confirm.register(registry),
+        feed.register(registry),
+    ];
+
+    let state = HarnessState {
+        theme,
+        tabs_model,
+        item_edit: TextEdit::new(item.value()),
+        item,
+        password_edit: TextEdit::new(""),
+        password,
+        otp,
+        price,
+        store,
+        ac_edit: TextEdit::new(""),
+        ac,
+        auto_buy,
+        alerts_sw,
+        delivery,
+        chips,
+        disc,
+        disc_child,
+        more_menu,
+        info_pop,
+        notes_dlg,
+        readiness,
+        sync_prog,
+        toasts,
+        stock,
+        buy_btn,
+        confirm,
+        feed,
+    };
+
+    (state, handles)
+}
+
+fn decode_png_and_assert_non_blank(png_bytes: &[u8], expected_w: u32, expected_h: u32) {
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "PNG signature missing");
+    let decoder = png::Decoder::new(Cursor::new(png_bytes));
+    let mut reader = decoder.read_info().expect("valid PNG header");
+    let mut buf = vec![0u8; reader.output_buffer_size().expect("PNG buffer size")];
+    let info = reader.next_frame(&mut buf).expect("decode PNG frame");
+    assert_eq!(info.width, expected_w);
+    assert_eq!(info.height, expected_h);
+    assert_eq!(info.color_type, png::ColorType::Rgba);
+
+    let pixels = &buf[..info.buffer_size()];
+    let mut unique_colors: HashSet<[u8; 4]> = HashSet::new();
+    for &chunk in pixels.as_chunks::<4>().0 {
+        unique_colors.insert(chunk);
+        if unique_colors.len() >= 8 {
+            break;
+        }
+    }
+    assert!(
+        unique_colors.len() >= 8,
+        "expected rich non-blank rendered UI PNG with >= 8 distinct colors, got {}",
+        unique_colors.len()
+    );
+}
+
+#[test]
+fn offscreen_png_capture_produces_non_blank_png_with_all_widgets() {
+    let registry = Registry::new();
+    let (state, _handles) = build_harness(&registry);
+    state.toasts.push(ToastMessage::new("Ready").with_description("Loaded workspace"));
+
+    let png_dark = render_view_png(state.clone(), harness_view, CaptureOptions::new(640, 480).with_dark(true)).expect("render dark PNG");
+    decode_png_and_assert_non_blank(&png_dark, 640, 480);
+
+    // Also render with dialog open, popover open, busy radio row, and light theme.
+    let _ = state.theme.select("light", ChangeSource::Mouse);
+    state.notes_dlg.open(ChangeSource::Mouse);
+    state.delivery.set_busy(Some("pickup".to_owned()));
+    let mut capturer = OffscreenCapturer::new().expect("capturer");
+    let png_light = capturer.capture_view(state, harness_view, CaptureOptions::new(640, 480).with_dark(false)).expect("render light PNG");
+    decode_png_and_assert_non_blank(&png_light, 640, 480);
+    assert_ne!(png_dark, png_light, "light and dark renders should differ");
+}
+
+#[tokio::test]
+async fn widget_bridge_sync_redaction_hidden_confirm_and_new_widgets() {
+    let registry = Registry::new();
+    let (mut state, mut handles) = build_harness(&registry);
+    let hidden_btn = ButtonModel::new("secret-debug", "Hidden Debug Reset").with_policy(AgentPolicy::new().with_hidden(true));
+    handles.push(hidden_btn.register(&registry));
+
+    // Default bridge without allow gate: confirm actions must be blocked.
+    let bridge = AgentBridge::new(registry.clone());
+    let snap = bridge.snapshot();
+    assert!(!snap.iter().any(|c| c.label.as_deref() == Some("Hidden Debug Reset")), "hidden control must be absent from snapshot");
+    assert!(
+        !snap.iter().any(|c| c.label.as_deref() == Some("Verbose trace")),
+        "closed collapsible child must be absent from snapshot"
+    );
+    assert!(snap.iter().any(|c| c.label.as_deref() == Some("Item name")));
+    assert!(snap.iter().any(|c| c.label.as_deref() == Some("Account password")));
+    assert!(snap.iter().any(|c| c.label.as_deref() == Some("Live alerts")));
+
+    // Hidden control refused in act and absent from query.
+    let query_hidden = bridge.query(Query::text("Hidden Debug")).expect("query");
+    assert!(query_hidden.is_empty());
+    let act_hidden = bridge.act(vec![AgentStep::new("Hidden Debug Reset", "press")]).await;
+    assert!(!act_hidden.ok);
+
+    // Confirm-gated button and confirm-gated menu item blocked without allow gate.
+    let act_blocked = bridge.act(vec![AgentStep::new("Submit test action", "press")]).await;
+    assert!(!act_blocked.ok);
+    assert!(
+        act_blocked.error.as_ref().is_some_and(|e| e.message.contains("Needs a person")),
+        "expected Needs a person, got {:?}",
+        act_blocked.error
+    );
+    let menu_blocked = bridge.act(vec![AgentStep::new("More actions", "press").with_args(vec![json!("Purge cache")])]).await;
+    assert!(!menu_blocked.ok);
+
+    // Agent mutations across original and new widgets + auto-reveal + secret redaction.
+    let res = bridge
+        .act(vec![
+            AgentStep::new("Item name", "setValue").with_args(vec![json!("Reference Display")]),
+            AgentStep::new("Account password", "setValue").with_args(vec![json!("hunter2-secret")]),
+            AgentStep::new("Verification code", "setValue").with_args(vec![json!("424242")]),
+            AgentStep::new("Target budget", "increment"),
+            AgentStep::new("Provider picker", "setValue").with_args(vec![json!("Beta")]),
+            AgentStep::new("Auto-sync enabled", "toggle"),
+            AgentStep::new("Live alerts", "setChecked").with_args(vec![json!(true)]),
+            AgentStep::new("View tabs", "select").with_args(vec![json!("Extra")]),
+            AgentStep::new("Delivery option", "setValue").with_args(vec![json!("Pickup")]),
+            AgentStep::new("Filters", "setValue").with_args(vec![json!(["New", "On sale"])]),
+            AgentStep::new("More actions", "press").with_args(vec![json!("Refresh")]),
+            AgentStep::new("Verbose trace", "toggle"),
+            AgentStep::new("Run check", "press"),
+            AgentStep::new("Activity items", "scrollToIndex").with_args(vec![json!(50)]),
+        ])
+        .await;
+    assert!(res.ok, "expected all steps ok, got {:?}", res.error);
+
+    let serialized = serde_json::to_string(&res).expect("serialize act result");
+    assert!(!serialized.contains("hunter2-secret"), "password leaked into act response");
+    assert!(!serialized.contains("424242"), "OTP leaked into act response");
+
+    assert_eq!(state.item.value(), "Reference Display");
+    state.item.sync_to_edit(&mut state.item_edit);
+    assert_eq!(state.item_edit.text, "Reference Display");
+
+    assert_eq!(state.password.value(), "hunter2-secret");
+    assert_eq!(state.otp.value(), "424242");
+    assert_eq!(state.price.value(), Some(409.0));
+    assert_eq!(state.store.value().as_deref(), Some("beta"));
+    assert!(state.auto_buy.checked());
+    assert!(state.alerts_sw.checked());
+    assert_eq!(state.tabs_model.value().as_deref(), Some("extra"));
+    assert_eq!(state.delivery.value().as_deref(), Some("pickup"));
+    assert_eq!(state.chips.values(), vec!["new".to_owned(), "sale".to_owned()]);
+    assert!(state.disc.is_open(), "collapsible auto-revealed");
+    assert!(state.disc_child.checked(), "collapsible descendant toggled");
+    assert_eq!(state.feed.viewport_offset(), 50.0 * 24.0);
+
+    // Snapshot redacts password and OTP values.
+    let after_snap = bridge.snapshot();
+    let pw_entry = after_snap.iter().find(|c| c.label.as_deref() == Some("Account password")).expect("password entry");
+    assert_eq!(pw_entry.state.get("value"), Some(&json!(REDACTED)));
+    let otp_entry = after_snap.iter().find(|c| c.label.as_deref() == Some("Verification code")).expect("otp entry");
+    assert_eq!(otp_entry.state.get("value"), Some(&json!(REDACTED)));
+
+    // Agent changes must NOT show up in user changes().
+    assert!(bridge.changes().is_empty());
+
+    // User changes DO show up in changes() (with secrets redacted!).
+    state.auto_buy.set_checked(false, ChangeSource::Mouse);
+    state.password.set_value("new-secret-pw", ChangeSource::Keyboard);
+    let user_changes = bridge.changes();
+    assert_eq!(user_changes.len(), 2);
+    assert_eq!(user_changes[0].source, ChangeSource::Mouse);
+    assert_eq!(user_changes[1].source, ChangeSource::Keyboard);
+    assert_eq!(user_changes[1].value, json!(REDACTED));
+    assert_eq!(user_changes[1].previous, json!(REDACTED));
+
+    // Confirm-gated button succeeds when bridge has allow_all(), opening the dialog.
+    let allowed_bridge = AgentBridge::with_allow(registry.clone(), allow_all());
+    let act_order = allowed_bridge.act(vec![AgentStep::new("Submit test action", "press")]).await;
+    assert!(act_order.ok, "expected allowed confirm step ok, got {:?}", act_order.error);
+    assert!(
+        act_order.appeared.iter().any(|c| c.label.as_deref() == Some("Confirm test action")),
+        "expected confirm dialog in appeared: {:?}",
+        act_order.appeared
+    );
+}
+
+#[test]
+fn virtual_list_renders_only_visible_window() {
+    let kit = Kit::neutral(true);
+    let list = VirtualList::new("vl", "Feed", 30.0, 200, 180.0, 2);
+
+    let rendered = AtomicUsize::new(0);
+    let _el = virtual_list::<()>(&list, &kit, 30.0, |idx, k| {
+        rendered.fetch_add(1, Ordering::Relaxed);
+        text(format!("Item {idx}")).font(k.ty.ui).color(k.c.text_base)
+    });
+    let first_count = rendered.load(Ordering::Relaxed);
+    assert!(first_count > 0 && first_count <= 12, "expected only visible window rendered, got {first_count}");
+
+    list.scroll_to_index(100, ChangeSource::Agent);
+    let mut indices = Vec::new();
+    let _el2 = virtual_list::<()>(&list, &kit, 30.0, |idx, k| {
+        indices.push(idx);
+        text(format!("Item {idx}")).font(k.ty.ui).color(k.c.text_base)
+    });
+    assert!(indices.len() <= 12, "expected bounded visible window after scroll, got {}", indices.len());
+    assert!(indices.contains(&100), "scrolled row 100 must be in visible window: {indices:?}");
+}
+
+#[tokio::test]
+async fn agent_server_picture_handler_writes_real_png_and_cleans_up_agent_json() {
+    let tmp = TempDir::new().expect("tempdir");
+    let agent_json = tmp.path().join("window").join("agent.json");
+    let png_path = tmp.path().join("capture.png");
+
+    let registry = Registry::new();
+    let (state, _handles) = build_harness(&registry);
+    let bridge = AgentBridge::new(registry);
+
+    let picture_handler: ui_sdk::PictureHandler = Arc::new(move || {
+        let state = state.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || render_view_png(state, harness_view, CaptureOptions::new(640, 480).with_dark(true)))
+                .await
+                .map_err(|err| ui_sdk::SdkError::Server(err.to_string()))?
+                .map_err(ui_sdk::SdkError::from)
+        })
+    });
+
+    let config = AgentServerConfig::new(&agent_json).with_picture_handler(picture_handler);
+    let cancel = CancellationToken::new();
+    let server = AgentServer::start(bridge, config, cancel).await.expect("start server");
+    assert!(agent_json.exists(), "agent.json must exist while running");
+
+    // Exercise `/picture` directly over HTTP/1.1 with bearer token from `agent.json`.
+    let port = server.port();
+    let token = server.token().to_owned();
+    let body = serde_json::to_string(&json!({ "path": png_path.to_str().expect("utf8 path") })).expect("json");
+    let req_bytes = format!(
+        "POST /picture HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    tokio::io::AsyncWriteExt::write_all(&mut stream, req_bytes.as_bytes()).await.expect("write");
+    let mut response = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut response).await.expect("read");
+    let response_str = String::from_utf8_lossy(&response);
+    assert!(response_str.starts_with("HTTP/1.1 200 OK"), "unexpected HTTP response: {response_str}");
+
+    let written = std::fs::read(&png_path).expect("read captured PNG");
+    decode_png_and_assert_non_blank(&written, 640, 480);
+
+    server.shutdown().await;
+    assert!(!agent_json.exists(), "agent.json must be removed on shutdown");
+}
+
+#[tokio::test]
+async fn password_field_model_enforces_secret_and_redacts_even_after_with_policy() {
+    let registry = Registry::new();
+    // Even if a caller passes `secret: false`, PasswordFieldModel must enforce `secret: true`.
+    let pw = PasswordFieldModel::new("vault-pw", "Vault password")
+        .with_policy(AgentPolicy::new().with_secret(false))
+        .with_value("initial-secret-pw");
+    let handle = pw.register(&registry);
+    let policy = registry.policy_for(handle.r#ref()).expect("registered policy");
+    assert!(policy.secret, "PasswordFieldModel must always enforce secret: true");
+
+    // Verify `password_input` compiles and renders with `&PasswordFieldModel`.
+    let kit = Kit::neutral(true);
+    let edit = TextEdit::new("");
+    let _el = password_input::<TextEdit>(&pw, &edit, &kit, |e| e);
+
+    let bridge = AgentBridge::with_allow(registry, allow_all());
+
+    let snap = bridge.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].component, ui_sdk::ComponentKind::PasswordField);
+    assert_eq!(snap[0].state.get("value"), Some(&json!(REDACTED)));
+
+    let queried = bridge.query(Query::text("Vault password")).expect("query");
+    assert_eq!(queried[0].state.get("value"), Some(&json!(REDACTED)));
+
+    let act_res = bridge.act(vec![AgentStep::new("Vault password", "setValue").with_args(vec![json!("super-secret-value-99")])]).await;
+    assert!(act_res.ok, "unexpected act error: {:?}", act_res.error);
+    assert_eq!(pw.value(), "super-secret-value-99");
+    let act_json = serde_json::to_string(&act_res).expect("serialize act");
+    assert!(!act_json.contains("super-secret-value-99"), "password leaked in act: {act_json}");
+
+    pw.set_value("keyboard-secret-11", ChangeSource::Keyboard);
+    let changes = bridge.changes();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].value, json!(REDACTED));
+    assert_eq!(changes[0].previous, json!(REDACTED));
+}
+
+#[tokio::test]
+async fn ui_thread_dispatcher_call_and_inspect_return_ui_closed_promptly_after_cancel_or_close() {
+    let spec = rune::AppSpec::new("Closed Loop Test", (320.0, 200.0), || 42usize, |_, _| rune::el());
+    let app = rune::App::new(spec);
+    let handle = app.handle();
+    let cancel = CancellationToken::new();
+    let dispatcher = UiThreadDispatcher::with_cancel(handle, cancel.clone());
+
+    // Start pending call & inspect while Rune loop is NOT running, then cancel token -> must resolve promptly.
+    let d_call = dispatcher.clone();
+    let d_inspect = dispatcher.clone();
+    let call_task = tokio::spawn(async move { d_call.call(|state, _| *state).await });
+    let inspect_task = tokio::spawn(async move { d_inspect.inspect(|state| *state).await });
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    cancel.cancel();
+
+    let call_res = tokio::time::timeout(std::time::Duration::from_millis(500), call_task)
+        .await
+        .expect("call must not hang")
+        .expect("join call");
+    assert!(matches!(call_res, Err(RuneBridgeError::UiClosed)), "expected UiClosed, got {call_res:?}");
+
+    let inspect_res = tokio::time::timeout(std::time::Duration::from_millis(500), inspect_task)
+        .await
+        .expect("inspect must not hang")
+        .expect("join inspect");
+    assert!(matches!(inspect_res, Err(RuneBridgeError::UiClosed)), "expected UiClosed, got {inspect_res:?}");
+
+    // Subsequent calls after close also resolve immediately with UiClosed.
+    let immediate = tokio::time::timeout(std::time::Duration::from_millis(200), dispatcher.call(|s, _| *s))
+        .await
+        .expect("immediate call must not hang");
+    assert!(matches!(immediate, Err(RuneBridgeError::UiClosed)));
+
+    // Dropping BridgeGuard also marks attached dispatcher closed.
+    let tmp = TempDir::new().expect("tempdir");
+    let bridge = AgentBridge::new(Registry::new());
+    let spec2 = rune::AppSpec::new("Guard Drop Test", (320.0, 200.0), || 7usize, |_, _| rune::el());
+    let app2 = rune::App::new(spec2);
+    let attached = RuneAgentBridge::for_data_dir(bridge, tmp.path()).attach(app2).expect("attach");
+    let attached_dispatcher = attached.dispatcher().clone();
+    let (_app2, guard) = attached.into_parts();
+    drop(guard);
+
+    let after_drop = tokio::time::timeout(std::time::Duration::from_millis(200), attached_dispatcher.inspect(|s| *s))
+        .await
+        .expect("inspect after guard drop must not hang");
+    assert!(matches!(after_drop, Err(RuneBridgeError::UiClosed)));
+}

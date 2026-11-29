@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+
+  ui-sdk:
+    name: ui-sdk (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p ui-sdk --all-targets -- -D warnings
+      - run: cargo clippy -p ui-sdk --lib -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D warnings
+      - run: cargo test -p ui-sdk
+
+  ui-sdk-rune:
+    name: ui-sdk-rune (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux GUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev libxi-dev libxrandr-dev libfontconfig1-dev libvulkan-dev
+      - run: cargo clippy -p ui-sdk-rune --all-targets -- -D warnings
+      - run: cargo clippy -p ui-sdk-rune --lib --bins -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D warnings
+      - run: cargo test -p ui-sdk-rune --lib
+      - run: cargo build -p ui-sdk-rune --bin demo

@@ -1,0 +1,30 @@
+[package]
+name = "ui-sdk-rune"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+readme = "../../README.md"
+description = "Rune and rune-kit widget bindings, offscreen PNG capture, and live agent bridge for ui-sdk"
+keywords = ["ui", "rune", "agent", "gui", "widgets"]
+categories = ["gui"]
+
+[lints]
+workspace = true
+
+[dependencies]
+parking_lot = "0.12"
+png = "0.18"
+rune = { git = "https://github.com/anomalyco/rune", rev = "869297850582be39b19ce65798ed829e16bf3961" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "869297850582be39b19ce65798ed829e16bf3961", default-features = false }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7"
+ui-sdk = { path = "../ui-sdk" }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }

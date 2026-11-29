@@ -1,0 +1,6 @@
+disallowed-methods = [
+    { path = "tokio::task::JoinHandle::abort", reason = "cancel runs through their CancellationToken instead" },
+]
+disallowed-types = [
+    { path = "anyhow::Error", reason = "use typed thiserror enums instead" },
+]
