@@ -25,5 +25,5 @@ pub use actions::{ButtonModel, button, button_with_text, work_button, work_butto
 pub use feedback::{meter, progress};
 pub use inputs::{PasswordFieldModel, TextFieldModel, TextInputOptions, field, number_input, otp_input, password_input, password_input_with_options, text_input, text_input_with_options};
 pub use navigation::{collapsible, scroll_area, separator, tabs, virtual_list};
-pub use overlays::{DialogOptions, confirm_dialog, dialog, dialog_with_options, menu, popover, toast_region, tooltip};
+pub use overlays::{DialogOptions, MenuOptions, confirm_dialog, dialog, dialog_with_options, menu, menu_with_options, popover, toast_region, tooltip};
 pub use selection::{CheckboxModel, SegmentedOptions, ToggleChipsLook, autocomplete, checkbox, radio_group, segmented_control, segmented_control_with_options, select, switch, toggle_chips};

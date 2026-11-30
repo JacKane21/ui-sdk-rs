@@ -14,10 +14,10 @@ use ui_sdk::{
     ToggleGroup, ToggleOption, VirtualList, WorkAction, allow_all,
 };
 use ui_sdk_rune::{
-    ButtonModel, CaptureOptions, CheckboxModel, DialogOptions, OffscreenCapturer, PasswordFieldModel, RuneAgentBridge, RuneBridgeError, SegmentedOptions, TextFieldModel, TextInputOptions,
-    ToggleChipsLook, UiThreadDispatcher, autocomplete, button, button_with_text, checkbox, collapsible, confirm_dialog, dialog, dialog_with_options, field, menu, meter, number_input, otp_input,
-    password_input, password_input_with_options, popover, progress, radio_group, render_view_png, scroll_area, segmented_control, segmented_control_with_options, select, separator, switch, tabs,
-    text_input, text_input_with_options, toast_region, toggle_chips, tooltip, virtual_list, work_button, work_button_with_text,
+    ButtonModel, CaptureOptions, CheckboxModel, DialogOptions, MenuOptions, OffscreenCapturer, PasswordFieldModel, RuneAgentBridge, RuneBridgeError, SegmentedOptions, TextFieldModel,
+    TextInputOptions, ToggleChipsLook, UiThreadDispatcher, autocomplete, button, button_with_text, checkbox, collapsible, confirm_dialog, dialog, dialog_with_options, field, menu, menu_with_options,
+    meter, number_input, otp_input, password_input, password_input_with_options, popover, progress, radio_group, render_view_png, scroll_area, segmented_control, segmented_control_with_options,
+    select, separator, switch, tabs, text_input, text_input_with_options, toast_region, toggle_chips, tooltip, virtual_list, work_button, work_button_with_text,
 };
 
 #[derive(Clone)]
@@ -823,6 +823,9 @@ fn visual_craft_light_and_dark_controls_and_dialogs_render_cleanly() {
             .capture_view(make_state(dark, open_dialog), visual_craft_view, CaptureOptions::new(760, 480).with_dark(dark))
             .expect("capture showcase PNG");
         decode_png_and_assert_non_blank(&png, 760, 480);
+        if let Some(dir) = std::env::var_os("UI_SDK_CAPTURE_DIR") {
+            std::fs::write(std::path::PathBuf::from(dir).join(filename), &png).expect("write capture");
+        }
         rendered.push((filename, png));
     }
 
@@ -998,4 +1001,114 @@ fn offscreen_capture_renders_open_menu_popover_select_and_layout_anchored_overla
         on_layout_diff >= 2_000 && on_layout_max_y >= 90,
         "on_layout-anchored popup must paint visibly after layout warmup + settle (differing pixels={on_layout_diff}, max_y={on_layout_max_y})"
     );
+}
+
+#[derive(Clone)]
+struct BlurDialogState {
+    dark: bool,
+    blur: Option<f32>,
+    modal: Dialog,
+}
+
+fn blur_dialog_view(state: &BlurDialogState, _cx: &mut Cx<BlurDialogState>) -> El {
+    let kit = Kit::neutral(state.dark);
+    let mut page = col().w_full().h_full().fill(kit.c.page).padding(16.0).gap(6.0);
+    for i in 0..18 {
+        page = page.child(
+            text(format!("$765.00  Synthetic Headphones  Apple  {i} need you  $765.00  Synthetic Headphones  Apple"))
+                .font(kit.ty.body_medium)
+                .color(kit.c.text_base),
+        );
+    }
+    let mut overlays = Vec::new();
+    let mut opts = DialogOptions::new();
+    if let Some(b) = state.blur {
+        opts = opts.with_backdrop_blur(b);
+    }
+    dialog_with_options::<BlurDialogState>(&state.modal, &kit, &mut overlays, opts, |k| text("Body").font(k.ty.ui).color(k.c.text_base));
+    root(page, overlays)
+}
+
+/// Sum of absolute horizontal luma steps in the strip left of the dialog panel.
+fn strip_edge_energy(rgba: &[u8], w: u32, h: u32, x_end: u32) -> u64 {
+    let luma = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        i64::from(rgba[i]) + i64::from(rgba[i + 1]) + i64::from(rgba[i + 2])
+    };
+    let mut sum = 0u64;
+    for y in 20..h - 20 {
+        for x in 1..x_end {
+            sum += (luma(x, y) - luma(x - 1, y)).unsigned_abs();
+        }
+    }
+    sum
+}
+
+#[test]
+fn modal_backdrop_blur_softens_background_text_in_offscreen_capture() {
+    let mut capturer = OffscreenCapturer::new().expect("offscreen capturer");
+    for dark in [false, true] {
+        let make = |blur: Option<f32>| BlurDialogState {
+            dark,
+            blur,
+            modal: Dialog::new("blur", "Watch item")
+                .with_open(true)
+                .with_button(DialogButton::new("Cancel").closes_dialog(true))
+                .with_button(DialogButton::new("Watch").primary(true).disabled(true)),
+        };
+        let opts = CaptureOptions::new(760, 420).with_dark(dark);
+        let blurred = capturer.capture_view(make(None), blur_dialog_view, opts.clone()).expect("blurred capture");
+        let sharp = capturer.capture_view(make(Some(0.0)), blur_dialog_view, opts).expect("sharp capture");
+        decode_png_and_assert_non_blank(&blurred, 760, 420);
+        if let Some(dir) = std::env::var_os("UI_SDK_CAPTURE_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::write(dir.join(format!("blur_dialog_{}.png", if dark { "dark" } else { "light" })), &blurred).expect("write capture");
+            std::fs::write(dir.join(format!("sharp_dialog_{}.png", if dark { "dark" } else { "light" })), &sharp).expect("write capture");
+        }
+        let (w, h, b) = decode_rgba(&blurred);
+        let (_, _, s) = decode_rgba(&sharp);
+        // Panel is 480pt wide centred in 760pt, so x < 130 is page behind the scrim.
+        let eb = strip_edge_energy(&b, w, h, 130);
+        let es = strip_edge_energy(&s, w, h, 130);
+        assert!(es > 0, "sharp backdrop must show text edges (dark={dark})");
+        assert!(eb * 3 < es, "backdrop blur must soften page text behind the modal (dark={dark}): blurred={eb} sharp={es}");
+        // The panel interior itself is drawn crisply (identical in both captures at its centre).
+        let c = (((h / 2) * w + w / 2) * 4) as usize;
+        assert_eq!(b[c..c + 4], s[c..c + 4], "panel interior must not be blurred (dark={dark})");
+    }
+}
+
+#[derive(Clone)]
+struct WideMenuState {
+    menu: Menu,
+    min_width: Option<f32>,
+}
+
+fn wide_menu_view(state: &WideMenuState, _cx: &mut Cx<WideMenuState>) -> El {
+    let kit = Kit::neutral(true);
+    let mut overlays = Vec::new();
+    let opts = state.min_width.map_or_else(MenuOptions::new, |w| MenuOptions::new().with_min_width(w));
+    let m = menu_with_options::<WideMenuState>(&state.menu, &kit, &mut overlays, None, opts);
+    root(col().w_full().h_full().fill(kit.c.page).padding(24.0).child(m), overlays)
+}
+
+#[test]
+fn menu_with_options_fits_wide_heading_and_honours_min_width() {
+    let heading = "very.long.address+watch@example-domain.com";
+    let menu = Menu::new("acct", "Account", vec![MenuActionItem::new("out", "Sign out")]).with_heading(heading);
+    menu.set_open(true, ChangeSource::Mouse);
+    for min_width in [None, Some(320.0)] {
+        let mut rt = rune::Runtime::new(WideMenuState { menu: menu.clone(), min_width }, wide_menu_view, (640.0, 360.0), rune::Env::new(true, 1.0));
+        rt.frame(1.0);
+        rt.settle_all();
+        rt.frame(1.0);
+        let (panel, _) = rt.presented("acct-menu").expect("menu surface");
+        let head = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(heading)).expect("heading text");
+        assert!(!head.text_cut, "menu heading must not truncate (min_width={min_width:?})");
+        let heading_w = head.rect[2];
+        assert!(panel[2] >= heading_w + 16.0, "menu ({}) must fit the full heading ({heading_w})", panel[2]);
+        if let Some(w) = min_width {
+            assert!(panel[2] >= w - 0.5, "menu ({}) must honour min width {w}", panel[2]);
+        }
+    }
 }

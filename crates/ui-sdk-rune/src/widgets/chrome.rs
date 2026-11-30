@@ -4,10 +4,24 @@ use rune_kit::{ButtonMetrics, ButtonVariant, ControlSize, Kit};
 /// Boxed UI event handler invoked with mutable application state and a Rune transaction.
 pub(crate) type TxHandler<S> = Box<dyn Fn(&mut S, &mut Tx) + 'static>;
 
-/// Default modal backdrop scrim: balanced dimming in light mode, deep dimming in dark mode.
+/// Default modal backdrop blur (Gaussian sigma in points) applied under the scrim so page text
+/// behind a modal softens instead of being sliced crisply at the panel edges.
+pub(crate) const DIALOG_BACKDROP_BLUR: f32 = 6.0;
+
+/// Default modal backdrop scrim tint drawn over the blurred page: lighter than a flat scrim
+/// because the blur already pushes the page back.
 #[must_use]
 pub(crate) fn dialog_scrim(kit: &Kit) -> Color {
-    if kit.dark { Color::BLACK.alpha(0.68) } else { Color::BLACK.alpha(0.34) }
+    if kit.dark { Color::BLACK.alpha(0.60) } else { oklch(0.22, 0.01, 265.0).alpha(0.30) }
+}
+
+/// Interpolates `t` of the way from `a` to `b` in Oklab (perceptually even blend).
+#[must_use]
+pub(crate) fn mix_oklab(a: Color, b: Color, t: f32) -> Color {
+    let [la, aa, ba, xa] = a.to_oklab();
+    let [lb, ab, bb, xb] = b.to_oklab();
+    let m = |x: f32, y: f32| x + (y - x) * t;
+    Color::from_oklab([m(la, lb), m(aa, ab), m(ba, bb), m(xa, xb)])
 }
 
 /// Modal card fill: crisp white in light mode; clearly lifted surface above `kit.c.page` in dark mode.
@@ -19,14 +33,14 @@ pub(crate) fn dialog_surface(kit: &Kit) -> Color {
     let [lp, _, _, _] = kit.c.page.to_oklab();
     let [ls, a_s, b_s, _] = kit.c.layer_01.to_oklab();
     let [lb, _, _, _] = kit.c.bg_base.to_oklab();
-    let l = ls.max(lb).max(lp + 0.065).clamp(0.245, 0.34);
+    let l = ls.max(lb).max(lp + 0.085).clamp(0.26, 0.35);
     Color::from_oklab([l, a_s.clamp(-0.005, 0.005), b_s.clamp(-0.005, 0.005), 1.0])
 }
 
 /// Crisp 1px modal panel border in both light and dark modes.
 #[must_use]
 pub(crate) fn dialog_border(kit: &Kit) -> Color {
-    if kit.dark { Color::WHITE.alpha(0.16) } else { Color::BLACK.alpha(0.12) }
+    if kit.dark { Color::WHITE.alpha(0.18) } else { Color::BLACK.alpha(0.12) }
 }
 
 /// Full-bleed hairline divider rule between modal header, body, and footer.
@@ -35,47 +49,22 @@ pub(crate) fn dialog_divider(kit: &Kit) -> Color {
     if kit.dark { Color::WHITE.alpha(0.11) } else { Color::BLACK.alpha(0.09) }
 }
 
-/// Layered drop shadows that separate dialogs cleanly from the dimmed backdrop.
+/// Layered drop shadows (deep ambient, mid key, tight contact) that lift dialogs cleanly off
+/// the blurred, dimmed backdrop.
 #[must_use]
-pub(crate) fn dialog_shadows(kit: &Kit) -> [Shadow; 2] {
+pub(crate) fn dialog_shadows(kit: &Kit) -> [Shadow; 3] {
+    let sh = |y: f32, blur: f32, spread: f32, a: f32| Shadow {
+        x: 0.0,
+        y,
+        blur,
+        spread,
+        color: Color::BLACK.alpha(a),
+        inset: false,
+    };
     if kit.dark {
-        [
-            Shadow {
-                x: 0.0,
-                y: 18.0,
-                blur: 44.0,
-                spread: -4.0,
-                color: Color::BLACK.alpha(0.64),
-                inset: false,
-            },
-            Shadow {
-                x: 0.0,
-                y: 6.0,
-                blur: 16.0,
-                spread: -2.0,
-                color: Color::BLACK.alpha(0.42),
-                inset: false,
-            },
-        ]
+        [sh(24.0, 56.0, -6.0, 0.70), sh(8.0, 20.0, -4.0, 0.48), sh(1.0, 3.0, 0.0, 0.40)]
     } else {
-        [
-            Shadow {
-                x: 0.0,
-                y: 12.0,
-                blur: 32.0,
-                spread: -4.0,
-                color: Color::BLACK.alpha(0.14),
-                inset: false,
-            },
-            Shadow {
-                x: 0.0,
-                y: 4.0,
-                blur: 10.0,
-                spread: -2.0,
-                color: Color::BLACK.alpha(0.08),
-                inset: false,
-            },
-        ]
+        [sh(24.0, 48.0, -8.0, 0.20), sh(8.0, 16.0, -4.0, 0.10), sh(1.0, 3.0, 0.0, 0.08)]
     }
 }
 
@@ -244,18 +233,18 @@ pub(crate) fn switch_palette(kit: &Kit, checked: bool) -> SwitchPalette {
             hover_overlay: if accent.luminance() > 0.55 { Color::BLACK.alpha(0.08) } else { Color::WHITE.alpha(0.10) },
         }
     } else if kit.dark {
-        // Dark OFF: muted dark neutral track + clear medium-light neutral thumb (distinct from bright white ON thumb).
+        // Dark OFF: clearly recessed dark track + crisp light-neutral knob (just below the white ON thumb).
         SwitchPalette {
-            track_fill: oklch(0.26, 0.0, 0.0),
-            track_border: Color::WHITE.alpha(0.16),
-            thumb_fill: oklch(0.68, 0.0, 0.0),
+            track_fill: oklch(0.205, 0.0, 0.0),
+            track_border: Color::WHITE.alpha(0.20),
+            thumb_fill: oklch(0.86, 0.0, 0.0),
             thumb_border: None,
             thumb_shadow: Some(Shadow {
                 x: 0.0,
                 y: 1.0,
                 blur: 2.0,
                 spread: 0.0,
-                color: Color::BLACK.alpha(0.28),
+                color: Color::BLACK.alpha(0.50),
                 inset: false,
             }),
             hover_overlay: Color::WHITE.alpha(0.06),
@@ -297,19 +286,19 @@ pub(crate) struct SegmentedPalette {
 pub(crate) fn segmented_palette(kit: &Kit) -> SegmentedPalette {
     if kit.dark {
         let [lp, _, _, _] = kit.c.page.to_oklab();
-        let trough_l = (lp + 0.035).clamp(0.215, 0.245);
-        let active_l = (trough_l + 0.105).clamp(0.32, 0.36);
+        let trough_l = (lp + 0.025).clamp(0.205, 0.235);
+        let active_l = (trough_l + 0.19).clamp(0.40, 0.43);
         SegmentedPalette {
             track_fill: oklch(trough_l, 0.003, 265.0),
-            track_border: Color::WHITE.alpha(0.13),
+            track_border: Color::WHITE.alpha(0.12),
             active_fill: oklch(active_l, 0.004, 265.0),
-            active_border: Color::WHITE.alpha(0.16),
+            active_border: Color::WHITE.alpha(0.24),
             active_shadow: Shadow {
                 x: 0.0,
                 y: 1.0,
                 blur: 3.0,
                 spread: 0.0,
-                color: Color::BLACK.alpha(0.36),
+                color: Color::BLACK.alpha(0.50),
                 inset: false,
             },
             active_ink: kit.c.text_base,
@@ -353,27 +342,7 @@ pub(crate) struct ButtonChrome {
 pub(crate) fn button_chrome(kit: &Kit, variant: ButtonVariant, disabled: bool) -> ButtonChrome {
     if disabled {
         return match variant {
-            ButtonVariant::Contrast | ButtonVariant::Submit => {
-                if kit.dark {
-                    ButtonChrome {
-                        fill: oklch(0.235, 0.0, 0.0),
-                        border: Some(Color::WHITE.alpha(0.10)),
-                        shadow: None,
-                        hover: Color::TRANSPARENT,
-                        pressed: Color::TRANSPARENT,
-                        ink: oklch(0.55, 0.0, 0.0),
-                    }
-                } else {
-                    ButtonChrome {
-                        fill: oklch(0.915, 0.0, 0.0),
-                        border: Some(Color::BLACK.alpha(0.08)),
-                        shadow: None,
-                        hover: Color::TRANSPARENT,
-                        pressed: Color::TRANSPARENT,
-                        ink: oklch(0.54, 0.0, 0.0),
-                    }
-                }
-            }
+            ButtonVariant::Contrast | ButtonVariant::Submit => disabled_primary_chrome(kit, variant),
             ButtonVariant::Loading => {
                 if kit.dark {
                     ButtonChrome {
@@ -443,8 +412,8 @@ pub(crate) fn button_chrome(kit: &Kit, variant: ButtonVariant, disabled: bool) -
     let neutral_secondary = |ink: Color| -> ButtonChrome {
         if kit.dark {
             ButtonChrome {
-                fill: Color::WHITE.alpha(0.06),
-                border: Some(Color::WHITE.alpha(0.14)),
+                fill: Color::WHITE.alpha(0.05),
+                border: Some(Color::WHITE.alpha(0.11)),
                 shadow: None,
                 hover: Color::WHITE.alpha(0.08),
                 pressed: Color::WHITE.alpha(0.13),
@@ -493,7 +462,7 @@ pub(crate) fn button_chrome(kit: &Kit, variant: ButtonVariant, disabled: bool) -
             if kit.dark {
                 ButtonChrome {
                     fill: Color::WHITE.alpha(0.04),
-                    border: Some(Color::WHITE.alpha(0.14)),
+                    border: Some(Color::WHITE.alpha(0.12)),
                     shadow: None,
                     hover: Color::WHITE.alpha(0.08),
                     pressed: Color::WHITE.alpha(0.13),
@@ -554,6 +523,34 @@ pub(crate) fn button_chrome(kit: &Kit, variant: ButtonVariant, disabled: bool) -
             }
         }
         ButtonVariant::Loading => button_chrome(kit, ButtonVariant::Loading, true),
+    }
+}
+
+/// Fraction of the enabled primary fill blended into the surface for a disabled primary button.
+pub(crate) const DISABLED_PRIMARY_TINT: f32 = 0.34;
+
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (a.luminance(), b.luminance());
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Disabled primary: the primary fill blended ~34% into the surface it sits on, borderless, with
+/// whichever accent-tinted label (deep accent or softened enabled ink) reads better on it. It
+/// stays recognisably the primary action without ever looking pressable.
+fn disabled_primary_chrome(kit: &Kit, variant: ButtonVariant) -> ButtonChrome {
+    let enabled = button_chrome(kit, variant, false);
+    let surface = dialog_surface(kit);
+    let fill = mix_oklab(surface, enabled.fill, DISABLED_PRIMARY_TINT);
+    let deep = mix_oklab(surface, enabled.fill, if kit.dark { 0.92 } else { 0.96 });
+    let soft = mix_oklab(fill, enabled.ink, 0.62);
+    let ink = if contrast_ratio(deep, fill) >= contrast_ratio(soft, fill) { deep } else { soft };
+    ButtonChrome {
+        fill,
+        border: None,
+        shadow: None,
+        hover: Color::TRANSPARENT,
+        pressed: Color::TRANSPARENT,
+        ink,
     }
 }
 

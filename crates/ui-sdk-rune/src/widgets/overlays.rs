@@ -28,6 +28,9 @@ pub struct DialogOptions<S = ()> {
     /// Optional backdrop scrim color (`None` uses a clean subtle light scrim or darkened dark
     /// scrim automatically matched to `kit.dark`).
     pub scrim: Option<Color>,
+    /// Optional backdrop blur sigma in points under the scrim (`None` uses the 6 pt default;
+    /// `Some(0.0)` turns blur off).
+    pub backdrop_blur: Option<f32>,
     /// When `true` (default), pressing Enter submits the dialog via `on_submit` (if set) or the
     /// primary enabled footer button unless a focused input intercepts Enter with its own handler.
     pub submit_on_enter: bool,
@@ -47,6 +50,7 @@ impl<S> fmt::Debug for DialogOptions<S> {
             .field("hide_header", &self.hide_header)
             .field("body_padding", &self.body_padding)
             .field("scrim", &self.scrim)
+            .field("backdrop_blur", &self.backdrop_blur)
             .field("submit_on_enter", &self.submit_on_enter)
             .field("has_on_submit", &self.on_submit.is_some())
             .finish()
@@ -61,6 +65,7 @@ impl<S> DialogOptions<S> {
             hide_header: false,
             body_padding: None,
             scrim: None,
+            backdrop_blur: None,
             submit_on_enter: true,
             on_submit: None,
         }
@@ -94,6 +99,14 @@ impl<S> DialogOptions<S> {
     #[must_use]
     pub const fn scrim(&self) -> Option<Color> {
         self.scrim
+    }
+
+    /// Overrides the modal backdrop blur sigma in points (`0.0` disables it; negative or
+    /// non-finite values clamp to `0.0`).
+    #[must_use]
+    pub fn with_backdrop_blur(mut self, sigma: f32) -> Self {
+        self.backdrop_blur = Some(if sigma.is_finite() { sigma.max(0.0) } else { 0.0 });
+        self
     }
 
     #[must_use]
@@ -153,12 +166,13 @@ fn dialog_divider(key: &'static str, kit: &Kit) -> El {
 }
 
 fn elevate_modal_panel(panel: El, kit: &Kit) -> El {
-    let [shadow_deep, shadow_tight] = chrome::dialog_shadows(kit);
+    let [shadow_deep, shadow_mid, shadow_contact] = chrome::dialog_shadows(kit);
     panel
         .fill(chrome::dialog_surface(kit))
         .border(1.0, chrome::dialog_border(kit))
         .box_shadow(shadow_deep)
-        .box_shadow(shadow_tight)
+        .box_shadow(shadow_mid)
+        .box_shadow(shadow_contact)
         .token_motion(kit.motion.overlay)
 }
 
@@ -259,6 +273,7 @@ pub fn confirm_dialog<S: 'static>(controller: &ConfirmController, kit: &Kit, ove
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
+            .backdrop_blur(chrome::DIALOG_BACKDROP_BLUR)
             .fill(chrome::dialog_scrim(kit))
             .token_motion(kit.motion.overlay)
             .a11y_hidden(),
@@ -289,6 +304,7 @@ pub fn dialog_with_options<S: 'static>(model: &Dialog, kit: &Kit, overlays: &mut
     let radius = kit.metrics.dialog.map(|m| m.radius).filter(|r| r.is_finite() && *r >= 0.0).unwrap_or_else(|| kit.radius.lg.max(10.0));
     let width = options.max_width.filter(|w| w.is_finite() && *w > 0.0).unwrap_or(DEFAULT_DIALOG_WIDTH);
     let scrim_color = options.scrim.unwrap_or_else(|| chrome::dialog_scrim(kit));
+    let backdrop_blur = options.backdrop_blur.unwrap_or(chrome::DIALOG_BACKDROP_BLUR);
     let explicit_pad = options.body_padding.filter(|p| p.is_finite() && *p >= 0.0);
     let chrome_pad_x = explicit_pad.filter(|p| *p > 0.0).unwrap_or(default_pad);
     let custom_submit = if options.submit_on_enter { options.on_submit } else { None };
@@ -400,6 +416,7 @@ pub fn dialog_with_options<S: 'static>(model: &Dialog, kit: &Kit, overlays: &mut
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
+            .backdrop_blur(backdrop_blur)
             .fill(scrim_color)
             .token_motion(kit.motion.overlay)
             .a11y_hidden(),
@@ -407,9 +424,44 @@ pub fn dialog_with_options<S: 'static>(model: &Dialog, kit: &Kit, overlays: &mut
     overlays.push(col().key(format!("{id}-layer")).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
 }
 
+/// Optional framing for [`menu_with_options`]: surface minimum width and inner padding.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MenuOptions {
+    /// Minimum surface width in points (`None` keeps the kit's 160 pt minimum). The surface still
+    /// grows to fit wider rows and headings such as an email address.
+    pub min_width: Option<f32>,
+    /// Uniform inner padding in points (`None` keeps the kit padding).
+    pub padding: Option<f32>,
+}
+
+impl MenuOptions {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { min_width: None, padding: None }
+    }
+
+    #[must_use]
+    pub fn with_min_width(mut self, min_width: f32) -> Self {
+        self.min_width = (min_width.is_finite() && min_width > 0.0).then_some(min_width);
+        self
+    }
+
+    #[must_use]
+    pub fn with_padding(mut self, padding: f32) -> Self {
+        self.padding = (padding.is_finite() && padding >= 0.0).then_some(padding);
+        self
+    }
+}
+
 /// Renders a [`ui_sdk::Menu`] (`MoreMenu`) using [`rune_kit::Menu`], pushing open popups into `overlays`.
 #[must_use]
 pub fn menu<S: 'static>(model: &Menu, kit: &Kit, overlays: &mut Vec<El>, custom_trigger: Option<El>) -> El {
+    menu_with_options::<S>(model, kit, overlays, custom_trigger, MenuOptions::new())
+}
+
+/// Renders a [`ui_sdk::Menu`] like [`menu`] with a caller-chosen minimum width and padding.
+#[must_use]
+pub fn menu_with_options<S: 'static>(model: &Menu, kit: &Kit, overlays: &mut Vec<El>, custom_trigger: Option<El>, options: MenuOptions) -> El {
     let id = model.id();
     let label = model.label();
     let heading = model.heading();
@@ -444,6 +496,12 @@ pub fn menu<S: 'static>(model: &Menu, kit: &Kit, overlays: &mut Vec<El>, custom_
     let mut km = KitMenu::new(id.clone()).label(label).trigger(trigger_el).open(open && !disabled).on_close(move |_s: &mut S| {
         m_close.set_open(false, ChangeSource::Mouse);
     });
+    if let Some(w) = options.min_width {
+        km = km.min_width(w);
+    }
+    if let Some(p) = options.padding {
+        km = km.padding(p);
+    }
 
     if let Some(head) = heading {
         km = km.group_label(head).separator();
@@ -768,15 +826,16 @@ mod tests {
         let light = Kit::neutral(false);
         let dark = Kit::neutral(true);
 
-        // Default scrim dims decisively in light mode (0.34) and dark mode (0.68).
-        assert!((chrome::dialog_scrim(&light).a - 0.34).abs() < 0.01);
-        assert!((chrome::dialog_scrim(&dark).a - 0.68).abs() < 0.01);
+        // Default scrim tints the blurred backdrop in light mode (0.30) and dark mode (0.60).
+        assert!((chrome::dialog_scrim(&light).a - 0.30).abs() < 0.01);
+        assert!((chrome::dialog_scrim(&dark).a - 0.60).abs() < 0.01);
+        assert_eq!(DialogOptions::<()>::new().with_backdrop_blur(-3.0).backdrop_blur, Some(0.0));
 
         // Dark modal surface is clearly lifted above dark page bg.
         let dark_surface = chrome::dialog_surface(&dark);
         let page_l = dark.c.page.to_oklab()[0];
         let surface_l = dark_surface.to_oklab()[0];
-        assert!(surface_l >= page_l + 0.055, "dark modal surface (L={surface_l:.3}) must be clearly lifted above page (L={page_l:.3})");
+        assert!(surface_l >= page_l + 0.08, "dark modal surface (L={surface_l:.3}) must be clearly lifted above page (L={page_l:.3})");
 
         // DialogOptions::with_scrim stores custom scrim override.
         let custom_scrim = Color::BLACK.alpha(0.33);
@@ -804,6 +863,10 @@ mod tests {
 
         let mut rt = Runtime::new(VisualDialogState { dlg }, view, (720.0, 520.0), Env::new(true, 1.0));
         rt.frame(1.0);
+
+        let scrim = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("craft-scrim"));
+        let scrim_blur = scrim.map(|e| e.backdrop_blur);
+        assert_eq!(scrim_blur, Some(chrome::DIALOG_BACKDROP_BLUR), "modal scrim must blur the page behind it");
 
         let Some((panel_rect, _)) = rt.presented("craft-dialog") else {
             panic!("expected craft-dialog panel");

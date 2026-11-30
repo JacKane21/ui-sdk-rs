@@ -759,12 +759,12 @@ mod tests {
         let dark_off_thumb_l = dark_off.thumb_fill.to_oklab()[0];
         let dark_off_track_l = dark_off.track_fill.to_oklab()[0];
         assert!(
-            (0.65..0.72).contains(&dark_off_thumb_l),
-            "dark OFF thumb must read clearly without being blazing white (L={dark_off_thumb_l:.3}): {:?}",
+            (0.82..0.90).contains(&dark_off_thumb_l),
+            "dark OFF thumb must be a crisp light-neutral knob just below the white ON thumb (L={dark_off_thumb_l:.3}): {:?}",
             dark_off.thumb_fill
         );
         assert!(
-            dark_off_thumb_l - dark_off_track_l >= 0.38,
+            dark_off_thumb_l - dark_off_track_l >= 0.55,
             "dark OFF thumb (L={dark_off_thumb_l:.3}) must contrast clearly against track (L={dark_off_track_l:.3})"
         );
         assert!(dark_on.thumb_fill.to_oklab()[0] > 0.92, "dark ON thumb must be crisp white: {:?}", dark_on.thumb_fill);
@@ -776,7 +776,7 @@ mod tests {
         let dark_seg_active_l = dark_seg.active_fill.to_oklab()[0];
         assert!(dark_seg_trough_l >= 0.21, "dark segmented trough must not read as a pitch-black hole (L={dark_seg_trough_l:.3})");
         assert!(
-            dark_seg_active_l >= dark_seg_trough_l + 0.09,
+            dark_seg_active_l >= dark_seg_trough_l + 0.16,
             "dark segmented active pill (L={dark_seg_active_l:.3}) must elevate clearly above trough (L={dark_seg_trough_l:.3})"
         );
 

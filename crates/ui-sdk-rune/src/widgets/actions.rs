@@ -427,21 +427,43 @@ mod tests {
                 assert!(primary.border.is_none(), "primary {primary_variant:?} (dark={dark}) must not draw an outer border ring");
             }
 
-            // Disabled primary must be muted neutral (never green-on-green or looking enabled).
+            // Disabled primary: muted accent tint (still reads as the primary), borderless, clearly
+            // weaker than enabled, legible label, and never fainter than a secondary Cancel.
             let enabled_primary = chrome::button_chrome(&kit, ButtonVariant::Contrast, false);
             let disabled_primary = chrome::button_chrome(&kit, ButtonVariant::Contrast, true);
+            let en_lab = enabled_primary.fill.to_oklab();
             let dis_lab = disabled_primary.fill.to_oklab();
+            let en_chroma = en_lab[1].hypot(en_lab[2]);
             let dis_chroma = dis_lab[1].hypot(dis_lab[2]);
-            assert!(dis_chroma < 0.005, "disabled primary (dark={dark}) must be neutral muted, got chroma={dis_chroma}");
-            assert_ne!(enabled_primary.fill, disabled_primary.fill);
+            assert!(disabled_primary.border.is_none(), "disabled primary (dark={dark}) must not draw a grey border");
+            assert!(
+                dis_chroma > 0.03 && dis_chroma < en_chroma * 0.7,
+                "disabled primary (dark={dark}) must be a muted accent tint: chroma={dis_chroma:.3} vs enabled {en_chroma:.3}"
+            );
+            let hue = |l: [f32; 4]| l[2].atan2(l[1]);
+            assert!((hue(dis_lab) - hue(en_lab)).abs() < 0.2, "disabled primary (dark={dark}) must keep the accent hue");
             let ink_delta = (disabled_primary.ink.to_oklab()[0] - dis_lab[0]).abs();
-            assert!(ink_delta >= 0.25, "disabled primary text must remain legible (dark={dark}): delta={ink_delta:.3}");
+            assert!(ink_delta >= 0.22, "disabled primary text must remain legible (dark={dark}): delta={ink_delta:.3}");
+            let surface_l = chrome::dialog_surface(&kit).to_oklab()[0];
+            let off_surface = (dis_lab[0] - surface_l).abs();
+            assert!(
+                off_surface >= 0.08,
+                "disabled primary (dark={dark}) must stand clearly off the surface, not vanish into it: dL={off_surface:.3}"
+            );
+
+            // Neutral-themed kit: disabled primary still differs from enabled and stays legible.
+            let neutral = Kit::neutral(dark);
+            let n_en = chrome::button_chrome(&neutral, ButtonVariant::Contrast, false);
+            let n_dis = chrome::button_chrome(&neutral, ButtonVariant::Contrast, true);
+            assert_ne!(n_en.fill, n_dis.fill);
+            let n_delta = (n_dis.ink.to_oklab()[0] - n_dis.fill.to_oklab()[0]).abs();
+            assert!(n_delta >= 0.22, "neutral disabled primary text must remain legible (dark={dark}): delta={n_delta:.3}");
 
             if dark {
                 for sec_variant in [ButtonVariant::Neutral, ButtonVariant::Outline] {
                     let sec = chrome::button_chrome(&kit, sec_variant, false);
                     let border = sec.border.expect("dark secondary button must carry a subtle hairline border");
-                    assert!(border.a <= 0.15, "dark secondary {sec_variant:?} border must stay subtle (<= 0.15), got {}", border.a);
+                    assert!(border.a <= 0.12, "dark secondary {sec_variant:?} border must stay subtle (<= 0.12), got {}", border.a);
                 }
             }
         }
