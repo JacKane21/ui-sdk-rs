@@ -466,7 +466,7 @@ pub fn menu<S: 'static>(model: &Menu, kit: &Kit, overlays: &mut Vec<El>, custom_
         km = km.item(ki);
     }
 
-    km.build(kit, overlays).key(id)
+    el().key(id).child(km.build(kit, overlays))
 }
 
 /// Renders a [`ui_sdk::Popover`] using [`rune_kit::Popover`], pushing open content into `overlays`.
@@ -493,7 +493,7 @@ pub fn popover<S: 'static>(model: &Popover, kit: &Kit, overlays: &mut Vec<El>, t
         pop = pop.child(content(kit));
     }
 
-    pop.build(kit, overlays).key(id)
+    el().key(id).child(pop.build(kit, overlays))
 }
 
 /// Wraps `trigger` with a tooltip (`Tip`), supporting both native hover/focus help text and controlled `open`.

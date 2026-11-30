@@ -135,6 +135,8 @@ impl OffscreenCapturer {
         if let Some((sans, mono)) = options.families {
             rt.set_font_families(sans, mono);
         }
+        rt.frame(0.0);
+        rt.settle_all();
         let result = self.capture_runtime(&mut rt, options.width, options.height);
         if let Some((sans, mono)) = previous_families {
             rt.set_font_families(&sans, &mono);

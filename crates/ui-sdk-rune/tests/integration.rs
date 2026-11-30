@@ -843,3 +843,156 @@ fn visual_craft_light_and_dark_controls_and_dialogs_render_cleanly() {
     let light_r = light_dlg_rgba[light_corner_idx];
     assert!(light_r >= 180, "light modal scrim must remain airy rather than murky dark grey (corner R={light_r})");
 }
+
+fn diff_pixel_stats(a_png: &[u8], b_png: &[u8]) -> (usize, u32) {
+    let (aw, ah, a) = decode_rgba(a_png);
+    let (bw, bh, b) = decode_rgba(b_png);
+    assert_eq!((aw, ah), (bw, bh), "compared PNG dimensions must match");
+    let mut count = 0usize;
+    let mut max_y = 0u32;
+    for (idx, (pa, pb)) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).enumerate() {
+        if pa != pb {
+            count += 1;
+            let y = (idx as u32) / aw;
+            if y > max_y {
+                max_y = y;
+            }
+        }
+    }
+    (count, max_y)
+}
+
+#[test]
+fn offscreen_capture_renders_open_menu_popover_select_and_layout_anchored_overlays() {
+    #[derive(Clone)]
+    struct OverlayCaptureState {
+        menu: Menu,
+        popover: Popover,
+        select: Select,
+        show_on_layout_popup: bool,
+        anchor_rect: Option<[f32; 4]>,
+    }
+
+    fn overlay_capture_view(state: &OverlayCaptureState, _cx: &mut Cx<OverlayCaptureState>) -> El {
+        let kit = Kit::neutral(true);
+        let mut overlays = Vec::new();
+
+        let pop_trigger = rune_kit::Button::new("Info").variant(ButtonVariant::Outline).build(&kit);
+        let custom_anchor = rune::el()
+            .key("custom-anchor")
+            .size(100.0, 28.0)
+            .radius(6.0)
+            .fill(kit.c.layer_02)
+            .on_layout(|s: &mut OverlayCaptureState, rect| {
+                s.anchor_rect = Some(rect);
+            });
+
+        if state.show_on_layout_popup
+            && let Some([x, y, _w, h]) = state.anchor_rect
+        {
+            overlays.push(
+                rune::col()
+                    .key("on-layout-popup")
+                    .absolute(x, y + h + 6.0)
+                    .w(180.0)
+                    .h(96.0)
+                    .padding(12.0)
+                    .radius(8.0)
+                    .fill(kit.c.surface_raised)
+                    .border(1.0, kit.c.border_strong)
+                    .transition(rune::Transition::opacity())
+                    .token_motion(kit.motion.overlay)
+                    .child(text("Anchored on frame 2").font(kit.ty.ui).color(kit.c.text_base)),
+            );
+        }
+
+        let page = col().w_full().h_full().fill(kit.c.page).padding(24.0).gap(16.0).child(
+            row()
+                .gap(16.0)
+                .items_start()
+                .child(menu::<OverlayCaptureState>(&state.menu, &kit, &mut overlays, None))
+                .child(popover::<OverlayCaptureState>(&state.popover, &kit, &mut overlays, pop_trigger, |pk| {
+                    col()
+                        .w(200.0)
+                        .gap(6.0)
+                        .child(text("Popover details body").font(pk.ty.ui).color(pk.c.text_base))
+                        .child(text("Rendered in offscreen capture").font(pk.ty.small).color(pk.c.text_muted))
+                }))
+                .child(rune::el().w(200.0).child(select::<OverlayCaptureState>(&state.select, &kit, &mut overlays)))
+                .child(custom_anchor),
+        );
+
+        root(page, overlays)
+    }
+
+    let make_state = || OverlayCaptureState {
+        menu: Menu::new(
+            "actions",
+            "Row actions",
+            vec![
+                MenuActionItem::new("edit", "Edit watch"),
+                MenuActionItem::new("pause", "Pause watch"),
+                MenuActionItem::new("delete", "Delete watch").danger(true),
+            ],
+        ),
+        popover: Popover::new("info", "Watch info").with_title("Watch info"),
+        select: Select::new(
+            "retailer",
+            "Retailer",
+            vec![OptionItem::new("amazon", "Amazon"), OptionItem::new("bestbuy", "Best Buy"), OptionItem::new("walmart", "Walmart")],
+        )
+        .with_value(Some("amazon".to_owned())),
+        show_on_layout_popup: false,
+        anchor_rect: None,
+    };
+
+    let opts = CaptureOptions::new(640, 360).with_dark(true);
+    let mut capturer = OffscreenCapturer::new().expect("offscreen capturer");
+
+    let closed_png = capturer.capture_view(make_state(), overlay_capture_view, opts.clone()).expect("closed PNG");
+    decode_png_and_assert_non_blank(&closed_png, 640, 360);
+
+    // 1. Open ui_sdk_rune::menu
+    let menu_open_state = make_state();
+    menu_open_state.menu.set_open(true, ChangeSource::Mouse);
+    let menu_open_png = capturer.capture_view(menu_open_state, overlay_capture_view, opts.clone()).expect("open menu PNG");
+    decode_png_and_assert_non_blank(&menu_open_png, 640, 360);
+    let (menu_diff, menu_max_y) = diff_pixel_stats(&closed_png, &menu_open_png);
+    assert!(
+        menu_diff >= 2_000 && menu_max_y >= 90,
+        "open menu popup must paint visibly below its trigger (differing pixels={menu_diff}, max_y={menu_max_y})"
+    );
+
+    // 2. Open ui_sdk_rune::popover
+    let popover_open_state = make_state();
+    popover_open_state.popover.open(ChangeSource::Mouse);
+    let popover_open_png = capturer.capture_view(popover_open_state, overlay_capture_view, opts.clone()).expect("open popover PNG");
+    decode_png_and_assert_non_blank(&popover_open_png, 640, 360);
+    let (popover_diff, popover_max_y) = diff_pixel_stats(&closed_png, &popover_open_png);
+    assert!(
+        popover_diff >= 2_000 && popover_max_y >= 90,
+        "open popover must paint visibly below its trigger (differing pixels={popover_diff}, max_y={popover_max_y})"
+    );
+
+    // 3. Open ui_sdk_rune::select
+    let select_open_state = make_state();
+    select_open_state.select.set_open(true, ChangeSource::Mouse);
+    let select_open_png = capturer.capture_view(select_open_state, overlay_capture_view, opts.clone()).expect("open select PNG");
+    decode_png_and_assert_non_blank(&select_open_png, 640, 360);
+    let (select_diff, select_max_y) = diff_pixel_stats(&closed_png, &select_open_png);
+    assert!(
+        select_diff >= 2_000 && select_max_y >= 90,
+        "open select dropdown must paint visibly below its trigger (differing pixels={select_diff}, max_y={select_max_y})"
+    );
+
+    // 4. Custom on_layout-anchored popup (computes anchor rect on frame 1, paints settled on frame 2)
+    let mut on_layout_state = make_state();
+    on_layout_state.show_on_layout_popup = true;
+    let on_layout_png = capturer.capture_view(on_layout_state, overlay_capture_view, opts).expect("on_layout popup PNG");
+    decode_png_and_assert_non_blank(&on_layout_png, 640, 360);
+    let (on_layout_diff, on_layout_max_y) = diff_pixel_stats(&closed_png, &on_layout_png);
+    assert!(
+        on_layout_diff >= 2_000 && on_layout_max_y >= 90,
+        "on_layout-anchored popup must paint visibly after layout warmup + settle (differing pixels={on_layout_diff}, max_y={on_layout_max_y})"
+    );
+}
