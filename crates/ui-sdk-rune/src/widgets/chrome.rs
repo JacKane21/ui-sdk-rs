@@ -4,10 +4,10 @@ use rune_kit::{ButtonMetrics, ButtonVariant, ControlSize, Kit};
 /// Boxed UI event handler invoked with mutable application state and a Rune transaction.
 pub(crate) type TxHandler<S> = Box<dyn Fn(&mut S, &mut Tx) + 'static>;
 
-/// Default modal backdrop scrim: airy translucent wash in light mode, rich dimming in dark mode.
+/// Default modal backdrop scrim: balanced dimming in light mode, deep dimming in dark mode.
 #[must_use]
 pub(crate) fn dialog_scrim(kit: &Kit) -> Color {
-    if kit.dark { Color::BLACK.alpha(0.52) } else { Color::BLACK.alpha(0.16) }
+    if kit.dark { Color::BLACK.alpha(0.68) } else { Color::BLACK.alpha(0.34) }
 }
 
 /// Modal card fill: crisp white in light mode; clearly lifted surface above `kit.c.page` in dark mode.
@@ -244,11 +244,11 @@ pub(crate) fn switch_palette(kit: &Kit, checked: bool) -> SwitchPalette {
             hover_overlay: if accent.luminance() > 0.55 { Color::BLACK.alpha(0.08) } else { Color::WHITE.alpha(0.10) },
         }
     } else if kit.dark {
-        // Dark OFF: muted dark neutral track + subdued neutral grey thumb (never blazing white).
+        // Dark OFF: muted dark neutral track + clear medium-light neutral thumb (distinct from bright white ON thumb).
         SwitchPalette {
             track_fill: oklch(0.26, 0.0, 0.0),
-            track_border: Color::WHITE.alpha(0.18),
-            thumb_fill: oklch(0.60, 0.0, 0.0),
+            track_border: Color::WHITE.alpha(0.16),
+            thumb_fill: oklch(0.68, 0.0, 0.0),
             thumb_border: None,
             thumb_shadow: Some(Shadow {
                 x: 0.0,
@@ -296,17 +296,20 @@ pub(crate) struct SegmentedPalette {
 #[must_use]
 pub(crate) fn segmented_palette(kit: &Kit) -> SegmentedPalette {
     if kit.dark {
+        let [lp, _, _, _] = kit.c.page.to_oklab();
+        let trough_l = (lp + 0.035).clamp(0.215, 0.245);
+        let active_l = (trough_l + 0.105).clamp(0.32, 0.36);
         SegmentedPalette {
-            track_fill: oklch(0.155, 0.004, 265.0),
-            track_border: Color::WHITE.alpha(0.12),
-            active_fill: oklch(0.305, 0.005, 265.0),
-            active_border: Color::WHITE.alpha(0.20),
+            track_fill: oklch(trough_l, 0.003, 265.0),
+            track_border: Color::WHITE.alpha(0.13),
+            active_fill: oklch(active_l, 0.004, 265.0),
+            active_border: Color::WHITE.alpha(0.16),
             active_shadow: Shadow {
                 x: 0.0,
                 y: 1.0,
                 blur: 3.0,
                 spread: 0.0,
-                color: Color::BLACK.alpha(0.38),
+                color: Color::BLACK.alpha(0.36),
                 inset: false,
             },
             active_ink: kit.c.text_base,
@@ -440,11 +443,11 @@ pub(crate) fn button_chrome(kit: &Kit, variant: ButtonVariant, disabled: bool) -
     let neutral_secondary = |ink: Color| -> ButtonChrome {
         if kit.dark {
             ButtonChrome {
-                fill: oklch(0.255, 0.0, 0.0),
-                border: Some(Color::WHITE.alpha(0.16)),
+                fill: Color::WHITE.alpha(0.06),
+                border: Some(Color::WHITE.alpha(0.14)),
                 shadow: None,
-                hover: Color::WHITE.alpha(0.07),
-                pressed: Color::WHITE.alpha(0.12),
+                hover: Color::WHITE.alpha(0.08),
+                pressed: Color::WHITE.alpha(0.13),
                 ink,
             }
         } else {
@@ -476,7 +479,7 @@ pub(crate) fn button_chrome(kit: &Kit, variant: ButtonVariant, disabled: bool) -
             let light_fill = fill.luminance() > 0.5;
             ButtonChrome {
                 fill,
-                border: Some(if kit.dark { Color::WHITE.alpha(0.10) } else { Color::BLACK.alpha(0.08) }),
+                border: None,
                 shadow: None,
                 hover: if light_fill { Color::BLACK.alpha(0.08) } else { Color::WHITE.alpha(0.10) },
                 pressed: if light_fill { Color::BLACK.alpha(0.15) } else { Color::WHITE.alpha(0.18) },
@@ -490,7 +493,7 @@ pub(crate) fn button_chrome(kit: &Kit, variant: ButtonVariant, disabled: bool) -
             if kit.dark {
                 ButtonChrome {
                     fill: Color::WHITE.alpha(0.04),
-                    border: Some(Color::WHITE.alpha(0.18)),
+                    border: Some(Color::WHITE.alpha(0.14)),
                     shadow: None,
                     hover: Color::WHITE.alpha(0.08),
                     pressed: Color::WHITE.alpha(0.13),
@@ -510,11 +513,11 @@ pub(crate) fn button_chrome(kit: &Kit, variant: ButtonVariant, disabled: bool) -
         ButtonVariant::Ghost => {
             if kit.dark {
                 ButtonChrome {
-                    fill: Color::WHITE.alpha(0.035),
-                    border: Some(Color::WHITE.alpha(0.14)),
+                    fill: Color::WHITE.alpha(0.03),
+                    border: Some(Color::WHITE.alpha(0.11)),
                     shadow: None,
-                    hover: Color::WHITE.alpha(0.08),
-                    pressed: Color::WHITE.alpha(0.13),
+                    hover: Color::WHITE.alpha(0.07),
+                    pressed: Color::WHITE.alpha(0.12),
                     ink: kit.c.text_base,
                 }
             } else {
@@ -533,7 +536,7 @@ pub(crate) fn button_chrome(kit: &Kit, variant: ButtonVariant, disabled: bool) -
             if kit.dark {
                 ButtonChrome {
                     fill: Color::TRANSPARENT,
-                    border: Some(Color::WHITE.alpha(0.12)),
+                    border: Some(Color::WHITE.alpha(0.10)),
                     shadow: None,
                     hover: Color::WHITE.alpha(0.07),
                     pressed: Color::WHITE.alpha(0.12),

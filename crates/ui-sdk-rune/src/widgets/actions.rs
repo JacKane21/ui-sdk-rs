@@ -421,6 +421,12 @@ mod tests {
                 assert!(border.a >= 0.10, "secondary {variant:?} (dark={dark}) border alpha must be visible, got {}", border.a);
             }
 
+            // Primary solid buttons carry no outer border ring.
+            for primary_variant in [ButtonVariant::Contrast, ButtonVariant::Submit] {
+                let primary = chrome::button_chrome(&kit, primary_variant, false);
+                assert!(primary.border.is_none(), "primary {primary_variant:?} (dark={dark}) must not draw an outer border ring");
+            }
+
             // Disabled primary must be muted neutral (never green-on-green or looking enabled).
             let enabled_primary = chrome::button_chrome(&kit, ButtonVariant::Contrast, false);
             let disabled_primary = chrome::button_chrome(&kit, ButtonVariant::Contrast, true);
@@ -430,6 +436,14 @@ mod tests {
             assert_ne!(enabled_primary.fill, disabled_primary.fill);
             let ink_delta = (disabled_primary.ink.to_oklab()[0] - dis_lab[0]).abs();
             assert!(ink_delta >= 0.25, "disabled primary text must remain legible (dark={dark}): delta={ink_delta:.3}");
+
+            if dark {
+                for sec_variant in [ButtonVariant::Neutral, ButtonVariant::Outline] {
+                    let sec = chrome::button_chrome(&kit, sec_variant, false);
+                    let border = sec.border.expect("dark secondary button must carry a subtle hairline border");
+                    assert!(border.a <= 0.15, "dark secondary {sec_variant:?} border must stay subtle (<= 0.15), got {}", border.a);
+                }
+            }
         }
     }
 }

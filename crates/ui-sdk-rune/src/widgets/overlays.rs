@@ -768,9 +768,9 @@ mod tests {
         let light = Kit::neutral(false);
         let dark = Kit::neutral(true);
 
-        // Default scrim is subtle in light mode (0.16) and darkened in dark mode (0.52).
-        assert!((chrome::dialog_scrim(&light).a - 0.16).abs() < 0.01);
-        assert!((chrome::dialog_scrim(&dark).a - 0.52).abs() < 0.01);
+        // Default scrim dims decisively in light mode (0.34) and dark mode (0.68).
+        assert!((chrome::dialog_scrim(&light).a - 0.34).abs() < 0.01);
+        assert!((chrome::dialog_scrim(&dark).a - 0.68).abs() < 0.01);
 
         // Dark modal surface is clearly lifted above dark page bg.
         let dark_surface = chrome::dialog_surface(&dark);

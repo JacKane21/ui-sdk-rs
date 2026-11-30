@@ -753,16 +753,32 @@ mod tests {
         let light = Kit::neutral(false);
         let dark = Kit::neutral(true);
 
-        // Dark OFF thumb must be subdued (not blazing white), while dark ON thumb is crisp white.
+        // Dark OFF thumb must read cleanly against the dark OFF track while staying clearly muted vs crisp white ON thumb.
         let dark_off = chrome::switch_palette(&dark, false);
         let dark_on = chrome::switch_palette(&dark, true);
+        let dark_off_thumb_l = dark_off.thumb_fill.to_oklab()[0];
+        let dark_off_track_l = dark_off.track_fill.to_oklab()[0];
         assert!(
-            dark_off.thumb_fill.to_oklab()[0] < 0.72,
-            "dark OFF thumb must be muted rather than blazing white: {:?}",
+            (0.65..0.72).contains(&dark_off_thumb_l),
+            "dark OFF thumb must read clearly without being blazing white (L={dark_off_thumb_l:.3}): {:?}",
             dark_off.thumb_fill
+        );
+        assert!(
+            dark_off_thumb_l - dark_off_track_l >= 0.38,
+            "dark OFF thumb (L={dark_off_thumb_l:.3}) must contrast clearly against track (L={dark_off_track_l:.3})"
         );
         assert!(dark_on.thumb_fill.to_oklab()[0] > 0.92, "dark ON thumb must be crisp white: {:?}", dark_on.thumb_fill);
         assert_ne!(dark_off.track_fill, dark_on.track_fill);
+
+        // Dark segmented control trough must sit lifted (not pitch-black) while active pill elevates cleanly above it.
+        let dark_seg = chrome::segmented_palette(&dark);
+        let dark_seg_trough_l = dark_seg.track_fill.to_oklab()[0];
+        let dark_seg_active_l = dark_seg.active_fill.to_oklab()[0];
+        assert!(dark_seg_trough_l >= 0.21, "dark segmented trough must not read as a pitch-black hole (L={dark_seg_trough_l:.3})");
+        assert!(
+            dark_seg_active_l >= dark_seg_trough_l + 0.09,
+            "dark segmented active pill (L={dark_seg_active_l:.3}) must elevate clearly above trough (L={dark_seg_trough_l:.3})"
+        );
 
         // Light OFF track must be visibly darker than white so the white thumb stands out clearly.
         let light_off = chrome::switch_palette(&light, false);

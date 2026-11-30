@@ -837,11 +837,14 @@ fn visual_craft_light_and_dark_controls_and_dialogs_render_cleanly() {
         "dark modal surface (luma sum {center_luma}) must be unmistakably lifted above dimmed dark backdrop (luma sum {corner_luma})"
     );
 
-    // Verify light scrim stays light and airy (corner luma > 180 per channel on light page).
+    // Verify light scrim (0.34) visibly dims the light backdrop without crushing it to dark grey.
     let (lw, _lh, light_dlg_rgba) = decode_rgba(&rendered[2].1);
     let light_corner_idx = ((10 * lw + 10) * 4) as usize;
     let light_r = light_dlg_rgba[light_corner_idx];
-    assert!(light_r >= 180, "light modal scrim must remain airy rather than murky dark grey (corner R={light_r})");
+    assert!(
+        (140..=185).contains(&light_r),
+        "light modal scrim must visibly dim the light backdrop without turning dark grey (corner R={light_r})"
+    );
 }
 
 fn diff_pixel_stats(a_png: &[u8], b_png: &[u8]) -> (usize, u32) {
