@@ -14,9 +14,10 @@ use ui_sdk::{
     ToggleGroup, ToggleOption, VirtualList, WorkAction, allow_all,
 };
 use ui_sdk_rune::{
-    ButtonModel, CaptureOptions, CheckboxModel, OffscreenCapturer, PasswordFieldModel, RuneAgentBridge, RuneBridgeError, TextFieldModel, ToggleChipsLook, UiThreadDispatcher, autocomplete, button,
-    checkbox, collapsible, confirm_dialog, dialog, field, menu, meter, number_input, otp_input, password_input, popover, progress, radio_group, render_view_png, scroll_area, segmented_control,
-    select, separator, switch, tabs, text_input, toast_region, toggle_chips, tooltip, virtual_list, work_button,
+    ButtonModel, CaptureOptions, CheckboxModel, DialogOptions, OffscreenCapturer, PasswordFieldModel, RuneAgentBridge, RuneBridgeError, TextFieldModel, TextInputOptions, ToggleChipsLook,
+    UiThreadDispatcher, autocomplete, button, button_with_text, checkbox, collapsible, confirm_dialog, dialog, dialog_with_options, field, menu, meter, number_input, otp_input, password_input,
+    password_input_with_options, popover, progress, radio_group, render_view_png, scroll_area, segmented_control, select, separator, switch, tabs, text_input, text_input_with_options, toast_region,
+    toggle_chips, tooltip, virtual_list, work_button, work_button_with_text,
 };
 
 #[derive(Clone)]
@@ -554,4 +555,100 @@ async fn ui_thread_dispatcher_call_and_inspect_return_ui_closed_promptly_after_c
         .await
         .expect("inspect after guard drop must not hang");
     assert!(matches!(after_drop, Err(RuneBridgeError::UiClosed)));
+}
+
+#[derive(Clone)]
+struct ErgonomicsState {
+    show_btn: ButtonModel,
+    watch_btn: ButtonModel,
+    clear_work: WorkAction,
+    price: TextFieldModel,
+    price_edit: TextEdit,
+    pw: PasswordFieldModel,
+    pw_edit: TextEdit,
+    order_dlg: Dialog,
+}
+
+fn ergonomics_view(state: &ErgonomicsState, _cx: &mut Cx<ErgonomicsState>) -> El {
+    let kit = Kit::neutral(true);
+    let mut overlays = Vec::new();
+    let page = col()
+        .w_full()
+        .h_full()
+        .fill(kit.c.page)
+        .padding(16.0)
+        .gap(12.0)
+        .child(
+            row()
+                .gap(8.0)
+                .child(button::<ErgonomicsState>(&state.show_btn, &kit, ButtonVariant::Neutral))
+                .child(button_with_text::<ErgonomicsState>(&state.watch_btn, "Watch", &kit, ButtonVariant::Contrast))
+                .child(work_button_with_text::<ErgonomicsState>(&state.clear_work, "Clear", &kit, ButtonVariant::Outline, |_, _| {})),
+        )
+        .child(text_input_with_options(
+            &state.price,
+            &state.price_edit,
+            &kit,
+            TextInputOptions::new().with_prefix("$").with_suffix("USD").with_on_submit(|_, _| {}),
+            |s: &mut ErgonomicsState| &mut s.price_edit,
+        ))
+        .child(password_input_with_options(
+            &state.pw,
+            &state.pw_edit,
+            &kit,
+            TextInputOptions::new().with_on_submit(|_, _| {}),
+            |s: &mut ErgonomicsState| &mut s.pw_edit,
+        ));
+
+    dialog_with_options::<ErgonomicsState>(
+        &state.order_dlg,
+        &kit,
+        &mut overlays,
+        DialogOptions::new().with_max_width(560.0).with_hide_header(true).with_body_padding(16.0),
+        |k| col().w_full().gap(6.0).child(text("Order #42").font(k.ty.body_medium).color(k.c.text_base)),
+    );
+    root(page, overlays)
+}
+
+#[tokio::test]
+async fn ergonomic_widget_options_render_and_preserve_agent_semantics() {
+    let registry = Registry::new();
+    let show_btn = ButtonModel::new("show-browser", "Show browser").with_display_label("Show");
+    let watch_btn = ButtonModel::new("watch-phone", "Watch iPhone 16");
+    let clear_work = WorkAction::new("clear-amazon", "Clear Amazon: stopped").on_press(|_| Ok(json!(true)));
+    let price = TextFieldModel::new("target-price", "Target price").with_value("249.00");
+    let pw = PasswordFieldModel::new("store-pw", "Store password");
+    let order_dlg = Dialog::new("order-details", "Order #42")
+        .with_open(true)
+        .with_button(DialogButton::new("Close").closes_dialog(true))
+        .with_button(DialogButton::new("Save").primary(true).closes_dialog(true));
+
+    let _handles = [
+        show_btn.register(&registry),
+        watch_btn.register(&registry),
+        clear_work.register(&registry),
+        price.register(&registry),
+        pw.register(&registry),
+        order_dlg.register(&registry),
+    ];
+
+    let bridge = AgentBridge::new(registry);
+    let snap = bridge.snapshot();
+    assert!(snap.iter().any(|c| c.label.as_deref() == Some("Show browser")));
+    assert!(snap.iter().any(|c| c.label.as_deref() == Some("Watch iPhone 16")));
+    assert!(snap.iter().any(|c| c.label.as_deref() == Some("Clear Amazon: stopped")));
+
+    let state = ErgonomicsState {
+        show_btn,
+        watch_btn,
+        clear_work,
+        price_edit: TextEdit::new(price.value()),
+        price,
+        pw_edit: TextEdit::new(""),
+        pw,
+        order_dlg,
+    };
+
+    let png = render_view_png(state, ergonomics_view, CaptureOptions::new(640, 420).with_dark(true)).expect("render ergonomic widgets PNG");
+    decode_png_and_assert_non_blank(&png, 640, 420);
 }

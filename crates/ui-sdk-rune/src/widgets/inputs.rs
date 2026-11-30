@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Field, Kit, State, TextInput as KitTextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Field, FieldMetrics, Kit, State, TextInput as KitTextInput};
 use serde_json::Value;
 use ui_sdk::{AgentPolicy, ChangeSource, ComponentAdapter, ComponentHandle, ComponentKind, ComponentRef, ComponentSnapshot, NumberInput, OtpInput, Registry, SdkError};
 
@@ -370,19 +371,126 @@ impl ComponentAdapter for PasswordFieldModel {
     }
 }
 
+type TextSubmitHandler<S> = Box<dyn Fn(&mut S, &mut Tx) + 'static>;
+
+/// Optional inline adornments and Enter-to-submit callback for [`text_input_with_options`] and
+/// [`password_input_with_options`].
+pub struct TextInputOptions<S = ()> {
+    pub prefix: Option<String>,
+    pub suffix: Option<String>,
+    on_submit: Option<TextSubmitHandler<S>>,
+}
+
+impl<S> Default for TextInputOptions<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S> fmt::Debug for TextInputOptions<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextInputOptions")
+            .field("prefix", &self.prefix)
+            .field("suffix", &self.suffix)
+            .field("has_on_submit", &self.on_submit.is_some())
+            .finish()
+    }
+}
+
+impl<S> TextInputOptions<S> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            prefix: None,
+            suffix: None,
+            on_submit: None,
+        }
+    }
+
+    /// Renders an inline leading adornment inside the input box (e.g. `"$"` for currency inputs).
+    #[must_use]
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// Renders an inline trailing adornment inside the input box (e.g. `"%"` or `"USD"`).
+    #[must_use]
+    pub fn with_suffix(mut self, suffix: impl Into<String>) -> Self {
+        self.suffix = Some(suffix.into());
+        self
+    }
+
+    /// Invoked when the user presses Enter while this input is focused.
+    ///
+    /// Intercepts Enter ahead of any enclosing dialog's default button. Leave unset to let Enter
+    /// fall through to an enclosing dialog's primary/default submit action.
+    #[must_use]
+    pub fn with_on_submit(mut self, handler: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_submit = Some(Box::new(handler));
+        self
+    }
+
+    #[must_use]
+    pub fn prefix(&self) -> Option<&str> {
+        self.prefix.as_deref()
+    }
+
+    #[must_use]
+    pub fn suffix(&self) -> Option<&str> {
+        self.suffix.as_deref()
+    }
+
+    #[must_use]
+    pub fn has_on_submit(&self) -> bool {
+        self.on_submit.is_some()
+    }
+}
+
 /// Renders a [`TextFieldModel`] with [`field`] + [`rune_kit::TextInput`].
 #[must_use]
 pub fn text_input<S: 'static>(model: &TextFieldModel, edit: &TextEdit, kit: &Kit, lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Copy + 'static) -> El {
-    render_text_input(model, edit, kit, false, lens)
+    render_text_input(model, edit, kit, false, TextInputOptions::new(), lens)
+}
+
+/// Renders a [`TextFieldModel`] with optional inline prefix/suffix adornments and Enter submit hook.
+#[must_use]
+pub fn text_input_with_options<S: 'static>(
+    model: &TextFieldModel,
+    edit: &TextEdit,
+    kit: &Kit,
+    options: TextInputOptions<S>,
+    lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Copy + 'static,
+) -> El {
+    render_text_input(model, edit, kit, false, options, lens)
 }
 
 /// Renders a [`PasswordFieldModel`] with `.secure()` masking and type-level `secret: true`.
 #[must_use]
 pub fn password_input<S: 'static>(model: &PasswordFieldModel, edit: &TextEdit, kit: &Kit, lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Copy + 'static) -> El {
-    render_text_input(&model.inner, edit, kit, true, lens)
+    render_text_input(&model.inner, edit, kit, true, TextInputOptions::new(), lens)
 }
 
-fn render_text_input<S: 'static>(model: &TextFieldModel, edit: &TextEdit, kit: &Kit, force_secure: bool, lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Copy + 'static) -> El {
+/// Renders a [`PasswordFieldModel`] with `.secure()` masking, optional adornments, and Enter submit hook.
+#[must_use]
+pub fn password_input_with_options<S: 'static>(
+    model: &PasswordFieldModel,
+    edit: &TextEdit,
+    kit: &Kit,
+    options: TextInputOptions<S>,
+    lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Copy + 'static,
+) -> El {
+    render_text_input(&model.inner, edit, kit, true, options, lens)
+}
+
+fn render_text_input<S: 'static>(
+    model: &TextFieldModel,
+    edit: &TextEdit,
+    kit: &Kit,
+    force_secure: bool,
+    options: TextInputOptions<S>,
+    lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Copy + 'static,
+) -> El {
     let (id, label, description, placeholder, password, disabled, read_only, error) = {
         let state = model.inner.lock();
         (
@@ -397,15 +505,16 @@ fn render_text_input<S: 'static>(model: &TextFieldModel, edit: &TextEdit, kit: &
         )
     };
     let m = model.clone();
+    let prefix = options.prefix.filter(|s| !s.is_empty());
+    let suffix = options.suffix.filter(|s| !s.is_empty());
+    let invalid = error.is_some();
 
-    let mut input = KitTextInput::new(edit)
-        .label(label.clone())
-        .placeholder(placeholder)
-        .width(None)
-        .invalid(error.is_some())
-        .read_only(read_only);
+    let mut input = KitTextInput::new(edit).label(label.clone()).placeholder(placeholder).width(None).invalid(invalid).read_only(read_only);
     if password {
         input = input.secure();
+    }
+    if let Some(sfx) = suffix {
+        input = input.trailing(text(sfx).key("suffix").font(kit.ty.ui_compact).color(kit.c.text_muted).a11y_hidden());
     }
     if disabled {
         input = input.state(State::Disabled);
@@ -414,9 +523,63 @@ fn render_text_input<S: 'static>(model: &TextFieldModel, edit: &TextEdit, kit: &
             let current = lens(s).text.clone();
             m.set_value(current, ChangeSource::Keyboard);
         });
+        if !read_only && let Some(on_submit) = options.on_submit {
+            input = input.on_submit(move |s: &mut S, tx: &mut Tx| on_submit(s, tx));
+        }
     }
 
-    field(label, description.as_deref(), error.as_deref(), input.build(kit), kit).key(id)
+    let control = if let Some(pfx) = prefix {
+        let metrics = kit.metrics.field.unwrap_or_else(|| FieldMetrics::kit(kit));
+        let style = kit.ty.ui_compact;
+        let height = metrics.height.max(style.line_px() + 12.0);
+        let focused = edit.focused && !disabled;
+        let red_prefix = invalid && !disabled && kit.invalid_text;
+        let prefix_color = if red_prefix { kit.c.danger.fg } else { kit.c.text_muted };
+        let mut prefix_el = text(pfx).key("prefix").font(style).color(prefix_color).a11y_hidden();
+        if disabled {
+            prefix_el = prefix_el.layer_opacity(0.5);
+        }
+        let inner = el().grow(1.0).shrink().min_w(0.0).child(input.plain().height(height).build(kit));
+
+        let mut shell = row()
+            .key("adorned-input")
+            .role("textbox")
+            .w_full()
+            .h(height)
+            .pl(metrics.padding_x)
+            .center_y()
+            .radius(metrics.radius)
+            .fill(kit.c.bg_base)
+            .token_motion(kit.motion.control)
+            .child(prefix_el)
+            .child(inner);
+
+        if disabled {
+            kit.elevate(shell, kit.elevation.input())
+        } else {
+            if !invalid && !focused {
+                shell = shell.hover(kit.c.hover);
+            }
+            if let Some(highlight) = kit.forced {
+                let bordered = if invalid {
+                    shell.border(2.0, kit.c.text_base).border_dash(4.0, 3.0)
+                } else {
+                    shell.border(1.0, kit.c.text_base)
+                };
+                if focused { bordered.outline(2.0, 2.0, highlight) } else { bordered }
+            } else if invalid {
+                shell.outline(metrics.focus_width, metrics.focus_offset, kit.c.danger.fg)
+            } else if focused {
+                shell.outline(metrics.focus_width, metrics.focus_offset, kit.c.border_focus)
+            } else {
+                kit.elevate(shell, kit.elevation.input())
+            }
+        }
+    } else {
+        input.build(kit)
+    };
+
+    field(label, description.as_deref(), error.as_deref(), control, kit).key(id)
 }
 
 /// Renders a [`ui_sdk::OtpInput`] as segmented digit cells (masked for `secret: true`).
@@ -568,4 +731,121 @@ pub fn number_input<S: 'static>(model: &NumberInput, kit: &Kit) -> El {
     let control = row().gap(6.0).center_y().child(dec_btn.build(kit).key("dec")).child(readout).child(inc_btn.build(kit).key("inc"));
 
     field(label, None, snap.error.as_deref(), control, kit).key(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col};
+    use rune_kit::Kit;
+
+    use super::{PasswordFieldModel, TextFieldModel, TextInputOptions, password_input_with_options, text_input_with_options};
+
+    struct InputTestState {
+        price: TextFieldModel,
+        price_edit: TextEdit,
+        tax: TextFieldModel,
+        tax_edit: TextEdit,
+        secret: PasswordFieldModel,
+        secret_edit: TextEdit,
+        price_submits: usize,
+        secret_submits: usize,
+    }
+
+    fn input_view(state: &InputTestState, _cx: &mut Cx<InputTestState>) -> El {
+        let kit = Kit::neutral(true);
+        col()
+            .w_full()
+            .padding(16.0)
+            .gap(12.0)
+            .child(text_input_with_options(
+                &state.price,
+                &state.price_edit,
+                &kit,
+                TextInputOptions::new().with_prefix("$").with_suffix("USD").with_on_submit(|s: &mut InputTestState, _| {
+                    s.price_submits += 1;
+                }),
+                |s: &mut InputTestState| &mut s.price_edit,
+            ))
+            .child(text_input_with_options(
+                &state.tax,
+                &state.tax_edit,
+                &kit,
+                TextInputOptions::new().with_suffix("%"),
+                |s: &mut InputTestState| &mut s.tax_edit,
+            ))
+            .child(password_input_with_options(
+                &state.secret,
+                &state.secret_edit,
+                &kit,
+                TextInputOptions::new().with_on_submit(|s: &mut InputTestState, _| {
+                    s.secret_submits += 1;
+                }),
+                |s: &mut InputTestState| &mut s.secret_edit,
+            ))
+    }
+
+    #[test]
+    fn text_input_options_prefix_suffix_and_enter_submit() {
+        let opts = TextInputOptions::<()>::new().with_prefix("$").with_suffix("USD").with_on_submit(|_, _| {});
+        assert_eq!(opts.prefix(), Some("$"));
+        assert_eq!(opts.suffix(), Some("USD"));
+        assert!(opts.has_on_submit());
+
+        let state = InputTestState {
+            price: TextFieldModel::new("target-price", "Target price").with_value("199.99"),
+            price_edit: TextEdit::new("199.99"),
+            tax: TextFieldModel::new("tax-rate", "Tax rate").with_value("8.25"),
+            tax_edit: TextEdit::new("8.25"),
+            secret: PasswordFieldModel::new("vault-secret", "Vault password"),
+            secret_edit: TextEdit::new(""),
+            price_submits: 0,
+            secret_submits: 0,
+        };
+
+        let mut rt = Runtime::new(state, input_view, (480.0, 320.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // Prefix and suffix adornments are laid out inside the adorned input box.
+        let Some((adorned_rect, _)) = rt.presented("adorned-input") else {
+            panic!("expected adorned-input box for prefixed text input");
+        };
+        let Some((prefix_rect, _)) = rt.presented("prefix") else {
+            panic!("expected inline prefix adornment");
+        };
+        assert!(
+            prefix_rect[0] >= adorned_rect[0] && prefix_rect[0] + prefix_rect[2] <= adorned_rect[0] + adorned_rect[2],
+            "prefix must sit inside adorned box: prefix={prefix_rect:?}, adorned={adorned_rect:?}"
+        );
+
+        // Clicking on the "$" prefix focuses the inner editor via role("textbox") press routing.
+        let Some((px, py)) = rt.find("prefix") else {
+            panic!("expected prefix hit coordinates");
+        };
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        rt.frame(0.0);
+        assert!(rt.state.price_edit.focused, "clicking prefix adornment should focus inner editor");
+
+        // Pressing Enter invokes the input's on_submit handler.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.price_submits, 1);
+
+        // Clicking the password field and pressing Enter invokes password_input_with_options's on_submit.
+        let Some((sx, sy)) = rt.find("vault-secret") else {
+            panic!("expected vault-secret field coordinates");
+        };
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.secret_submits, 1);
+    }
 }

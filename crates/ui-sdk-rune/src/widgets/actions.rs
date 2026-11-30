@@ -13,6 +13,7 @@ type PressHandler = Arc<dyn Fn(ChangeSource) -> Result<Value, SdkError> + Send +
 struct ButtonState {
     id: String,
     label: String,
+    display_label: Option<String>,
     row: Option<String>,
     disabled: bool,
     policy: AgentPolicy,
@@ -34,6 +35,7 @@ impl ButtonModel {
             inner: Arc::new(Mutex::new(ButtonState {
                 id: id.into(),
                 label: label.into(),
+                display_label: None,
                 row: None,
                 disabled: false,
                 policy: AgentPolicy::default(),
@@ -42,6 +44,14 @@ impl ButtonModel {
                 binding: None,
             })),
         }
+    }
+
+    /// Sets concise visible text rendered on screen while keeping [`Self::label`] as the
+    /// accessible and agent-bridge name.
+    #[must_use]
+    pub fn with_display_label(self, display_label: impl Into<String>) -> Self {
+        self.inner.lock().display_label = Some(display_label.into());
+        self
     }
 
     #[must_use]
@@ -99,6 +109,17 @@ impl ButtonModel {
     #[must_use]
     pub fn label(&self) -> String {
         self.inner.lock().label.clone()
+    }
+
+    /// Optional concise visible text rendered on screen instead of [`Self::label`].
+    #[must_use]
+    pub fn display_label(&self) -> Option<String> {
+        self.inner.lock().display_label.clone()
+    }
+
+    /// Updates or clears the concise visible text rendered on screen.
+    pub fn set_display_label(&self, display_label: Option<String>) {
+        self.inner.lock().display_label = display_label;
     }
 
     #[must_use]
@@ -164,19 +185,40 @@ impl ComponentAdapter for ButtonModel {
 }
 
 /// Renders a [`ButtonModel`] using [`rune_kit::Button`], wiring clicks with [`ChangeSource::Mouse`].
+///
+/// If [`ButtonModel::display_label`] is set to a non-empty string, it is rendered visibly while
+/// [`ButtonModel::label`] stays the accessible and agent-bridge name.
 #[must_use]
 pub fn button<S: 'static>(model: &ButtonModel, kit: &Kit, variant: ButtonVariant) -> El {
+    render_button::<S>(model, None, kit, variant)
+}
+
+/// Renders a [`ButtonModel`] with explicit concise visible text while keeping
+/// [`ButtonModel::label`] as the accessible and agent-bridge name.
+#[must_use]
+pub fn button_with_text<S: 'static>(model: &ButtonModel, display_text: impl Into<String>, kit: &Kit, variant: ButtonVariant) -> El {
+    render_button::<S>(model, Some(display_text.into()), kit, variant)
+}
+
+fn render_button<S: 'static>(model: &ButtonModel, visible_override: Option<String>, kit: &Kit, variant: ButtonVariant) -> El {
     let id = model.id();
-    let label = model.label();
+    let accessible_label = model.label();
+    let visible_label = visible_override.or_else(|| model.display_label()).filter(|s| !s.is_empty());
     let disabled = model.is_disabled();
     let m = model.clone();
 
-    let mut btn = Button::new(label).variant(variant).control_size(ControlSize::Large);
+    let mut btn = Button::new(accessible_label.clone()).variant(variant).control_size(ControlSize::Large);
+    if let Some(visible) = visible_label
+        && visible != accessible_label
+    {
+        btn = btn.label_with(move |font, ink| text(visible).key("label").font(font).color(ink));
+    }
     if disabled {
         btn = btn.state(State::Disabled);
     } else {
-        btn = btn.on_press(move |_s: &mut S| {
-            let _ = m.press(ChangeSource::Mouse);
+        btn = btn.on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+            let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+            let _ = m.press(source);
         });
     }
     btn.build(kit).key(id)
@@ -186,8 +228,20 @@ pub fn button<S: 'static>(model: &ButtonModel, kit: &Kit, variant: ButtonVariant
 /// and inline error text.
 #[must_use]
 pub fn work_button<S: 'static>(action: &WorkAction, kit: &Kit, variant: ButtonVariant, on_user_press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+    render_work_button(action, None, kit, variant, on_user_press)
+}
+
+/// Renders a [`WorkAction`] with explicit concise visible button text while keeping the action's
+/// registered label as the accessible and agent-bridge name.
+#[must_use]
+pub fn work_button_with_text<S: 'static>(action: &WorkAction, display_text: impl Into<String>, kit: &Kit, variant: ButtonVariant, on_user_press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
+    render_work_button(action, Some(display_text.into()), kit, variant, on_user_press)
+}
+
+fn render_work_button<S: 'static>(action: &WorkAction, visible_override: Option<String>, kit: &Kit, variant: ButtonVariant, on_user_press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
     let snap = action.inspect();
-    let label = snap.label.unwrap_or_else(|| snap.id.clone());
+    let accessible_label = snap.label.unwrap_or_else(|| snap.id.clone());
+    let visible_label = visible_override.filter(|s| !s.is_empty()).unwrap_or_else(|| accessible_label.clone());
     let pending = snap.pending;
     let disabled = snap.disabled || pending;
     let error = snap.error;
@@ -195,15 +249,18 @@ pub fn work_button<S: 'static>(action: &WorkAction, kit: &Kit, variant: ButtonVa
 
     let btn_el = if pending {
         let spinner = Spinner::new().size(14.0).color(kit.c.text_base).build(kit);
-        let text_label = format!("{label}…");
-        Button::new(label)
+        let text_label = format!("{visible_label}…");
+        Button::new(accessible_label)
             .variant(ButtonVariant::Loading)
             .control_size(ControlSize::Large)
             .state(State::Disabled)
             .label_with(move |font, ink| row().gap(6.0).center_y().child(spinner).child(text(text_label).font(font).color(ink)))
             .build(kit)
     } else {
-        let mut btn = Button::new(label).variant(variant).control_size(ControlSize::Large);
+        let mut btn = Button::new(accessible_label.clone()).variant(variant).control_size(ControlSize::Large);
+        if visible_label != accessible_label {
+            btn = btn.label_with(move |font, ink| text(visible_label).key("label").font(font).color(ink));
+        }
         if disabled {
             btn = btn.state(State::Disabled);
         } else {
@@ -217,4 +274,119 @@ pub fn work_button<S: 'static>(action: &WorkAction, kit: &Kit, variant: ButtonVa
         container = container.child(text(err).font(kit.ty.small).color(kit.c.danger.fg));
     }
     container
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rune::{Cx, El, Env, Runtime, row};
+    use rune_kit::{ButtonVariant, Kit};
+    use serde_json::json;
+    use ui_sdk::{AgentBridge, AgentStep, ChangeSource, Registry, WorkAction};
+
+    use super::{ButtonModel, button, button_with_text, work_button_with_text};
+
+    #[derive(Clone)]
+    struct ActionTestState {
+        full_btn: ButtonModel,
+        short_btn: ButtonModel,
+        override_btn: ButtonModel,
+        work: WorkAction,
+        work_clicks: Arc<AtomicUsize>,
+    }
+
+    fn action_view(state: &ActionTestState, _cx: &mut Cx<ActionTestState>) -> El {
+        let kit = Kit::neutral(true);
+        let clicks = Arc::clone(&state.work_clicks);
+        row()
+            .gap(8.0)
+            .items_start()
+            .child(button::<ActionTestState>(&state.full_btn, &kit, ButtonVariant::Neutral))
+            .child(button::<ActionTestState>(&state.short_btn, &kit, ButtonVariant::Neutral))
+            .child(button_with_text::<ActionTestState>(&state.override_btn, "Watch", &kit, ButtonVariant::Contrast))
+            .child(work_button_with_text::<ActionTestState>(&state.work, "Clear", &kit, ButtonVariant::Outline, move |_, _| {
+                clicks.fetch_add(1, Ordering::Relaxed);
+            }))
+    }
+
+    #[tokio::test]
+    async fn display_labels_keep_accessible_and_agent_names_while_rendering_concise_text() {
+        let registry = Registry::new();
+        let full_btn = ButtonModel::new("show-full", "Show browser window");
+        let short_btn = ButtonModel::new("show-short", "Show browser window").with_display_label("Show");
+        let override_btn = ButtonModel::new("watch-item", "Watch iPhone 16");
+        let work = WorkAction::new("clear-amazon", "Clear Amazon: stopped").on_press(|_| Ok(json!("cleared")));
+
+        assert_eq!(short_btn.display_label().as_deref(), Some("Show"));
+        let _handles = [full_btn.register(&registry), short_btn.register(&registry), override_btn.register(&registry), work.register(&registry)];
+
+        // Agent bridge resolves controls by their full accessible labels.
+        let bridge = AgentBridge::new(registry);
+        let snap = bridge.snapshot();
+        assert_eq!(snap.iter().filter(|c| c.label.as_deref() == Some("Show browser window")).count(), 2);
+        assert!(snap.iter().any(|c| c.label.as_deref() == Some("Watch iPhone 16")));
+        assert!(snap.iter().any(|c| c.label.as_deref() == Some("Clear Amazon: stopped")));
+
+        let res = bridge.act(vec![AgentStep::new("Watch iPhone 16", "press"), AgentStep::new("Clear Amazon: stopped", "press")]).await;
+        assert!(res.ok, "expected agent press by accessible name to succeed: {:?}", res.error);
+        assert_eq!(override_btn.press_count(), 1);
+
+        // Render in headless Rune runtime: verify concise visible width + preserved AccessKit names.
+        let work_clicks = Arc::new(AtomicUsize::new(0));
+        let state = ActionTestState {
+            full_btn,
+            short_btn: short_btn.clone(),
+            override_btn: override_btn.clone(),
+            work: work.clone(),
+            work_clicks: Arc::clone(&work_clicks),
+        };
+        let mut rt = Runtime::new(state, action_view, (800.0, 200.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let full_rect = rt.presented("show-full").map(|(r, _)| r);
+        let short_rect = rt.presented("show-short").map(|(r, _)| r);
+        let (Some(full_r), Some(short_r)) = (full_rect, short_rect) else {
+            panic!("expected both show-full and show-short buttons to be laid out");
+        };
+        let full_w = full_r[2];
+        let short_w = short_r[2];
+        assert!(
+            short_w < full_w,
+            "concise display label 'Show' ({short_w}pt) should render narrower than 'Show browser window' ({full_w}pt)"
+        );
+
+        let tree = rt.accessibility_tree();
+        let names: Vec<&str> = tree.nodes.iter().filter_map(|(_, node)| node.label()).collect();
+        assert!(names.contains(&"Show browser window"), "missing accessible label in a11y tree: {names:?}");
+        assert!(names.contains(&"Watch iPhone 16"), "missing accessible label in a11y tree: {names:?}");
+        assert!(names.contains(&"Clear Amazon: stopped"), "missing accessible label in a11y tree: {names:?}");
+
+        // Clicking rendered buttons triggers their handlers.
+        if let Some((x, y)) = rt.find("show-short") {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        }
+        assert_eq!(short_btn.press_count(), 1);
+
+        if let Some((x, y)) = rt.find("clear-amazon") {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+        }
+        assert_eq!(work_clicks.load(Ordering::Relaxed), 1);
+
+        // Pending work button keeps its accessible name while displaying concise "Clear…".
+        assert!(work.try_start(ChangeSource::Mouse));
+        rt.invalidate();
+        rt.frame(0.0);
+        let pending_tree = rt.accessibility_tree();
+        let pending_names: Vec<&str> = pending_tree.nodes.iter().filter_map(|(_, node)| node.label()).collect();
+        assert!(pending_names.contains(&"Clear Amazon: stopped"));
+
+        short_btn.set_display_label(None);
+        assert_eq!(short_btn.display_label(), None);
+    }
 }

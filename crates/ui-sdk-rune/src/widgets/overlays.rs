@@ -1,9 +1,101 @@
-use rune::{El, col, row, text};
+use std::fmt;
+
+use rune::{El, Tx, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog as KitDialog, Kit, Menu as KitMenu, MenuItem as KitMenuItem, Popover as KitPopover, State, Toast as KitToast, ToastRegion as KitToastRegion,
-    Tooltip as KitTooltip,
+    Button, ButtonVariant, ControlSize, Dialog as KitDialog, DialogMetrics, Kit, Menu as KitMenu, MenuItem as KitMenuItem, Popover as KitPopover, State, Toast as KitToast,
+    ToastRegion as KitToastRegion, Tooltip as KitTooltip,
 };
 use ui_sdk::{ChangeSource, ComponentAdapter, ConfirmController, Dialog, Menu, Popover, ToastQueue};
+
+const DEFAULT_DIALOG_WIDTH: f32 = 480.0;
+
+type DialogSubmitHandler<S> = Box<dyn Fn(&mut S, &mut Tx) + 'static>;
+
+/// Configurable width, header visibility, body padding, and Enter-to-submit options for
+/// [`dialog_with_options`].
+pub struct DialogOptions<S = ()> {
+    /// Maximum width of the dialog panel in points (`None` keeps the 480 pt default).
+    pub max_width: Option<f32>,
+    /// Omits the built-in title/description/close header row so dialogs with bespoke headers
+    /// do not render a redundant title band above their own header.
+    pub hide_header: bool,
+    /// Optional uniform body padding in points (`None` uses the kit's dialog padding; `Some(0.0)`
+    /// allows full-bleed custom headers and content).
+    pub body_padding: Option<f32>,
+    /// When `true` (default), pressing Enter submits the dialog via `on_submit` (if set) or the
+    /// primary enabled footer button unless a focused input intercepts Enter with its own handler.
+    pub submit_on_enter: bool,
+    on_submit: Option<DialogSubmitHandler<S>>,
+}
+
+impl<S> Default for DialogOptions<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S> fmt::Debug for DialogOptions<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DialogOptions")
+            .field("max_width", &self.max_width)
+            .field("hide_header", &self.hide_header)
+            .field("body_padding", &self.body_padding)
+            .field("submit_on_enter", &self.submit_on_enter)
+            .field("has_on_submit", &self.on_submit.is_some())
+            .finish()
+    }
+}
+
+impl<S> DialogOptions<S> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            max_width: None,
+            hide_header: false,
+            body_padding: None,
+            submit_on_enter: true,
+            on_submit: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_max_width(mut self, max_width: f32) -> Self {
+        self.max_width = Some(max_width);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_hide_header(mut self, hide_header: bool) -> Self {
+        self.hide_header = hide_header;
+        self
+    }
+
+    #[must_use]
+    pub fn with_body_padding(mut self, padding: f32) -> Self {
+        self.body_padding = Some(padding);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_submit_on_enter(mut self, submit_on_enter: bool) -> Self {
+        self.submit_on_enter = submit_on_enter;
+        self
+    }
+
+    /// Sets a custom Enter-to-submit handler for the dialog (e.g. when the dialog renders its own
+    /// footer controls rather than [`ui_sdk::DialogButton`] entries). Also enables `submit_on_enter`.
+    #[must_use]
+    pub fn with_on_submit(mut self, handler: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.submit_on_enter = true;
+        self.on_submit = Some(Box::new(handler));
+        self
+    }
+
+    #[must_use]
+    pub fn has_on_submit(&self) -> bool {
+        self.on_submit.is_some()
+    }
+}
 
 /// Renders an active [`ui_sdk::ConfirmController`] request as a modal [`rune_kit::Dialog`],
 /// pushing its scrim and panel into `overlays`.
@@ -51,8 +143,15 @@ pub fn confirm_dialog<S: 'static>(controller: &ConfirmController, kit: &Kit, ove
     dialog.child(body).build(kit, overlays);
 }
 
-/// Renders a controlled [`ui_sdk::Dialog`] with focus trap, Escape dismiss, body content, and footer buttons.
+/// Renders a controlled [`ui_sdk::Dialog`] with focus trap, Escape dismiss, body content,
+/// footer buttons, and Enter-to-submit on its primary button.
 pub fn dialog<S: 'static>(model: &Dialog, kit: &Kit, overlays: &mut Vec<El>, content: impl FnOnce(&Kit) -> El) {
+    dialog_with_options::<S>(model, kit, overlays, DialogOptions::new(), content);
+}
+
+/// Renders a controlled [`ui_sdk::Dialog`] with configurable width, optional hidden header,
+/// custom body padding, and Enter-to-submit behavior.
+pub fn dialog_with_options<S: 'static>(model: &Dialog, kit: &Kit, overlays: &mut Vec<El>, options: DialogOptions<S>, content: impl FnOnce(&Kit) -> El) {
     if !model.is_open() {
         return;
     }
@@ -63,10 +162,37 @@ pub fn dialog<S: 'static>(model: &Dialog, kit: &Kit, overlays: &mut Vec<El>, con
     let dismissible = model.is_dismissible();
     let buttons = model.buttons();
 
-    let mut body = col().w_full().px(16.0).pb(16.0).gap(12.0).child(content(kit));
+    let metrics = kit.metrics.dialog.unwrap_or_else(|| DialogMetrics::kit(kit));
+    let default_pad = if metrics.padding.is_finite() && metrics.padding >= 0.0 { metrics.padding } else { 16.0 };
+    let width = options.max_width.filter(|w| w.is_finite() && *w > 0.0).unwrap_or(DEFAULT_DIALOG_WIDTH);
+    let custom_submit = if options.submit_on_enter { options.on_submit } else { None };
+    let mark_primary_default = options.submit_on_enter && custom_submit.is_none();
+
+    let mut body = match options.body_padding.filter(|p| p.is_finite() && *p >= 0.0) {
+        Some(pad) => col().w_full().padding(pad).gap(12.0),
+        None if options.hide_header => col().w_full().padding(default_pad).gap(12.0),
+        None => col().w_full().px(default_pad).pb(default_pad).gap(12.0),
+    };
+
+    if let Some(submit_handler) = custom_submit {
+        body = body.child(
+            el().key("dlg-default-submit")
+                .absolute(0.0, 0.0)
+                .size(1.0, 1.0)
+                .a11y_hidden()
+                .default_button()
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| submit_handler(s, tx)),
+        );
+    }
+
+    body = body.child(content(kit));
 
     if !buttons.is_empty() {
         let mut footer = row().w_full().gap(8.0).justify_end();
+        if options.body_padding == Some(0.0) {
+            footer = footer.px(default_pad).pb(default_pad);
+        }
+        let mut assigned_default = false;
         for (idx, btn_def) in buttons.into_iter().enumerate() {
             let variant = if btn_def.danger || btn_def.primary { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
             let mut btn = Button::new(btn_def.label.clone()).variant(variant).control_size(ControlSize::Large);
@@ -75,26 +201,70 @@ pub fn dialog<S: 'static>(model: &Dialog, kit: &Kit, overlays: &mut Vec<El>, con
             } else {
                 let m = model.clone();
                 let label = btn_def.label;
-                btn = btn.on_press(move |_s: &mut S| {
-                    let _ = m.press_button(&label, ChangeSource::Mouse);
+                btn = btn.on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+                    let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+                    let _ = m.press_button(&label, source);
                 });
             }
-            footer = footer.child(btn.build(kit).key(format!("dlg-btn-{idx}")));
+            let mut built = btn.build(kit).key(format!("dlg-btn-{idx}"));
+            if mark_primary_default && !assigned_default && btn_def.primary && !btn_def.disabled {
+                built = built.default_button();
+                assigned_default = true;
+            }
+            footer = footer.child(built);
         }
         body = body.child(footer);
     }
 
-    let mut dlg = KitDialog::new(id, title).open(true).fit().close_disabled(!dismissible);
-    if let Some(desc) = description {
-        dlg = dlg.description(desc);
+    if options.hide_header {
+        let radius = if metrics.radius.is_finite() && metrics.radius >= 0.0 { metrics.radius } else { kit.radius.md };
+        let body_slot = col().key("body").w_full().shrink().min_h(0.0).child(body);
+        let panel = col()
+            .key(format!("{id}-dialog"))
+            .role("dialog")
+            .label(title)
+            .description(description.unwrap_or_default())
+            .w_full()
+            .max_w(width)
+            .shrink()
+            .min_h(0.0)
+            .radius(radius)
+            .fill(kit.c.layer_01)
+            .child(body_slot)
+            .token_motion(kit.motion.overlay);
+        let panel = kit.elevate(panel, &kit.elevation.overlay);
+        let panel = if dismissible {
+            let m_close = model.clone();
+            panel.modal_tx(true, move |_s: &mut S, tx: &mut Tx| {
+                let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+                m_close.close(source);
+            })
+        } else {
+            panel.modal_trap()
+        };
+        overlays.push(
+            el().key(format!("{id}-scrim"))
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(kit.c.scrim)
+                .token_motion(kit.motion.overlay)
+                .a11y_hidden(),
+        );
+        overlays.push(col().key(format!("{id}-layer")).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
+    } else {
+        let mut dlg = KitDialog::new(id, title).open(true).width(width).fit().close_disabled(!dismissible);
+        if let Some(desc) = description {
+            dlg = dlg.description(desc);
+        }
+        if dismissible {
+            let m_close = model.clone();
+            dlg = dlg.on_close(move |_s: &mut S| {
+                m_close.close(ChangeSource::Mouse);
+            });
+        }
+        dlg.child(body).build(kit, overlays);
     }
-    if dismissible {
-        let m_close = model.clone();
-        dlg = dlg.on_close(move |_s: &mut S| {
-            m_close.close(ChangeSource::Mouse);
-        });
-    }
-    dlg.child(body).build(kit, overlays);
 }
 
 /// Renders a [`ui_sdk::Menu`] (`MoreMenu`) using [`rune_kit::Menu`], pushing open popups into `overlays`.
@@ -206,4 +376,238 @@ pub fn toast_region<S: 'static>(queue: &ToastQueue, kit: &Kit, overlays: &mut Ve
         region = region.toast(toast.build(kit));
     }
     overlays.push(region.build(kit));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use parking_lot::Mutex;
+    use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col, el, text};
+    use rune_kit::{Kit, root};
+    use serde_json::json;
+    use ui_sdk::{ChangeSource, Dialog, DialogButton};
+
+    use super::{DialogOptions, dialog, dialog_with_options};
+    use crate::widgets::inputs::{TextFieldModel, TextInputOptions, text_input, text_input_with_options};
+
+    struct LayoutDialogState {
+        dlg: Dialog,
+        hide_header: bool,
+        max_width: Option<f32>,
+    }
+
+    fn layout_dialog_view(state: &LayoutDialogState, _cx: &mut Cx<LayoutDialogState>) -> El {
+        let kit = Kit::neutral(true);
+        let mut overlays = Vec::new();
+        let mut opts = DialogOptions::new().with_hide_header(state.hide_header);
+        if let Some(w) = state.max_width {
+            opts = opts.with_max_width(w);
+        }
+        dialog_with_options::<LayoutDialogState>(&state.dlg, &kit, &mut overlays, opts, |k| {
+            col().w_full().child(text("Bespoke dialog header").key("bespoke-hdr").font(k.ty.body_medium).color(k.c.text_base))
+        });
+        root(el().w_full().h_full(), overlays)
+    }
+
+    #[test]
+    fn dialog_options_configure_width_and_hide_header_while_preserving_modal_escape() {
+        let dlg = Dialog::new("order-dlg", "Order details").with_description("Review item").with_open(true);
+        let state = LayoutDialogState {
+            dlg: dlg.clone(),
+            hide_header: false,
+            max_width: None,
+        };
+        let mut rt = Runtime::new(state, layout_dialog_view, (800.0, 600.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let Some((default_rect, _)) = rt.presented("order-dlg-dialog") else {
+            panic!("expected default dialog panel");
+        };
+        let default_w = default_rect[2];
+        assert!((default_w - 480.0).abs() < 1.0, "expected default 480pt dialog width, got {default_w}");
+        assert!(rt.presented("header").is_some(), "default dialog should render built-in header");
+
+        // Switch to custom width (640pt) and hide_header: true, advancing time so overlay motion settles.
+        rt.state.hide_header = true;
+        rt.state.max_width = Some(640.0);
+        rt.invalidate();
+        rt.frame(1.0);
+
+        let Some((wide_rect, _)) = rt.presented("order-dlg-dialog") else {
+            panic!("expected custom wide dialog panel");
+        };
+        let wide_w = wide_rect[2];
+        assert!((wide_w - 640.0).abs() < 1.0, "expected custom 640pt dialog width, got {wide_w}");
+        assert!(rt.presented("header").is_none(), "hide_header: true must omit built-in header band");
+
+        // Accessible dialog name is still preserved on the panel.
+        let tree = rt.accessibility_tree();
+        assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Order details")), "headless dialog must preserve accessible title");
+
+        // Escape still dismisses a dismissible hide_header dialog.
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!dlg.is_open(), "Escape should close dismissible hide_header dialog");
+    }
+
+    struct SubmitDialogState {
+        dlg: Dialog,
+        name: TextFieldModel,
+        name_edit: TextEdit,
+        zip: TextFieldModel,
+        zip_edit: TextEdit,
+        zip_lookups: usize,
+        custom_submits: usize,
+        use_custom_on_submit: bool,
+        submit_on_enter: bool,
+    }
+
+    fn submit_dialog_view(state: &SubmitDialogState, _cx: &mut Cx<SubmitDialogState>) -> El {
+        let kit = Kit::neutral(true);
+        let mut overlays = Vec::new();
+        let body = |k: &Kit| {
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(text_input(&state.name, &state.name_edit, k, |s: &mut SubmitDialogState| &mut s.name_edit))
+                .child(text_input_with_options(
+                    &state.zip,
+                    &state.zip_edit,
+                    k,
+                    TextInputOptions::new().with_on_submit(|s: &mut SubmitDialogState, _| {
+                        s.zip_lookups += 1;
+                    }),
+                    |s: &mut SubmitDialogState| &mut s.zip_edit,
+                ))
+        };
+
+        if state.use_custom_on_submit {
+            let opts = DialogOptions::new()
+                .with_hide_header(true)
+                .with_on_submit(|s: &mut SubmitDialogState, _| {
+                    s.custom_submits += 1;
+                })
+                .with_submit_on_enter(state.submit_on_enter);
+            dialog_with_options(&state.dlg, &kit, &mut overlays, opts, body);
+        } else if !state.submit_on_enter {
+            dialog_with_options::<SubmitDialogState>(&state.dlg, &kit, &mut overlays, DialogOptions::new().with_submit_on_enter(false), body);
+        } else {
+            dialog::<SubmitDialogState>(&state.dlg, &kit, &mut overlays, body);
+        }
+        root(el().w_full().h_full(), overlays)
+    }
+
+    #[test]
+    fn enter_submits_dialog_primary_button_while_input_on_submit_intercepts() {
+        let primary_presses = Arc::new(AtomicUsize::new(0));
+        let last_source = Arc::new(Mutex::new(None::<ChangeSource>));
+        let presses_cb = Arc::clone(&primary_presses);
+        let source_cb = Arc::clone(&last_source);
+
+        let dlg = Dialog::new("edit-profile", "Edit profile")
+            .with_open(true)
+            .with_button(DialogButton::new("Cancel").closes_dialog(true))
+            .with_button(DialogButton::new("Save").primary(true).closes_dialog(true).on_press(move |source| {
+                presses_cb.fetch_add(1, Ordering::Relaxed);
+                *source_cb.lock() = Some(source);
+                Ok(json!("saved"))
+            }));
+
+        let state = SubmitDialogState {
+            dlg: dlg.clone(),
+            name: TextFieldModel::new("profile-name", "Name").with_value("Primary"),
+            name_edit: TextEdit::new("Primary"),
+            zip: TextFieldModel::new("profile-zip", "ZIP code").with_value("94107"),
+            zip_edit: TextEdit::new("94107"),
+            zip_lookups: 0,
+            custom_submits: 0,
+            use_custom_on_submit: false,
+            submit_on_enter: true,
+        };
+
+        let mut rt = Runtime::new(state, submit_dialog_view, (640.0, 480.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // 1. Focus the ZIP field (which has its own on_submit) and press Enter:
+        //    ZIP lookup runs; dialog primary button is NOT pressed and dialog stays open.
+        let Some((zx, zy)) = rt.find("profile-zip") else {
+            panic!("expected profile-zip coordinates");
+        };
+        rt.pointer_down(zx, zy);
+        rt.pointer_up(zx, zy);
+        rt.frame(0.0);
+        assert!(rt.state.zip_edit.focused);
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.zip_lookups, 1, "ZIP input on_submit must intercept Enter");
+        assert_eq!(primary_presses.load(Ordering::Relaxed), 0, "intercepted Enter must not press dialog primary button");
+        assert!(dlg.is_open(), "dialog must stay open after ZIP input intercepts Enter");
+
+        // 2. Focus the plain Name field (no input on_submit) and press Enter:
+        //    Enter falls through to the dialog's primary button with ChangeSource::Keyboard.
+        let Some((nx, ny)) = rt.find("profile-name") else {
+            panic!("expected profile-name coordinates");
+        };
+        rt.pointer_down(nx, ny);
+        rt.pointer_up(nx, ny);
+        rt.frame(0.0);
+        assert!(rt.state.name_edit.focused);
+
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(primary_presses.load(Ordering::Relaxed), 1, "Enter in plain input should submit dialog primary button");
+        assert_eq!(*last_source.lock(), Some(ChangeSource::Keyboard));
+        assert!(!dlg.is_open(), "primary closes_dialog button should close dialog");
+
+        // 3. Opting out via submit_on_enter(false) prevents Enter from pressing the primary button.
+        dlg.open(ChangeSource::Programmatic);
+        rt.state.submit_on_enter = false;
+        rt.invalidate();
+        rt.frame(0.0);
+        let Some((nx2, ny2)) = rt.find("profile-name") else {
+            panic!("expected profile-name after reopening dialog");
+        };
+        rt.pointer_down(nx2, ny2);
+        rt.pointer_up(nx2, ny2);
+        rt.frame(0.0);
+        assert!(rt.state.name_edit.focused, "profile-name must be focused for step 3");
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(primary_presses.load(Ordering::Relaxed), 1, "submit_on_enter(false) must disable Enter submission");
+        assert!(dlg.is_open());
+
+        // 4. Custom DialogOptions::with_on_submit works even without footer buttons (e.g. bespoke footer).
+        rt.state.use_custom_on_submit = true;
+        rt.state.submit_on_enter = true;
+        rt.invalidate();
+        rt.frame(0.0);
+        let Some((nx3, ny3)) = rt.find("profile-name") else {
+            panic!("expected profile-name for custom on_submit step");
+        };
+        rt.pointer_down(nx3, ny3);
+        rt.pointer_up(nx3, ny3);
+        rt.frame(0.0);
+        assert!(rt.state.name_edit.focused, "profile-name must be focused for step 4");
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.custom_submits, 1, "DialogOptions::with_on_submit must fire on Enter");
+    }
 }

@@ -20,9 +20,9 @@ impl Binding {
     }
 }
 
-pub use actions::{ButtonModel, button, work_button};
+pub use actions::{ButtonModel, button, button_with_text, work_button, work_button_with_text};
 pub use feedback::{meter, progress};
-pub use inputs::{PasswordFieldModel, TextFieldModel, field, number_input, otp_input, password_input, text_input};
+pub use inputs::{PasswordFieldModel, TextFieldModel, TextInputOptions, field, number_input, otp_input, password_input, password_input_with_options, text_input, text_input_with_options};
 pub use navigation::{collapsible, scroll_area, separator, tabs, virtual_list};
-pub use overlays::{confirm_dialog, dialog, menu, popover, toast_region, tooltip};
+pub use overlays::{DialogOptions, confirm_dialog, dialog, dialog_with_options, menu, popover, toast_region, tooltip};
 pub use selection::{CheckboxModel, ToggleChipsLook, autocomplete, checkbox, radio_group, segmented_control, select, switch, toggle_chips};
