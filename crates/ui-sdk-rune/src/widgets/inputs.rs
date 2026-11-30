@@ -37,6 +37,14 @@ pub fn field(label: impl Into<String>, description: Option<&str>, error: Option<
     }
 }
 
+fn field_without_label(error: Option<&str>, control: El, kit: &Kit) -> El {
+    let mut column = col().w_full().shrink().min_w(0.0).gap(4.0).items_start().child(control);
+    if let Some(err) = error.filter(|err| !err.is_empty()) {
+        column = column.child(text(err.to_owned()).font(kit.ty.small).color(kit.c.danger.fg));
+    }
+    column
+}
+
 struct TextFieldState {
     id: String,
     label: String,
@@ -386,6 +394,7 @@ type TextSubmitHandler<S> = Box<dyn Fn(&mut S, &mut Tx) + 'static>;
 pub struct TextInputOptions<S = ()> {
     pub prefix: Option<String>,
     pub suffix: Option<String>,
+    pub hidden_label: bool,
     on_submit: Option<TextSubmitHandler<S>>,
 }
 
@@ -400,6 +409,7 @@ impl<S> fmt::Debug for TextInputOptions<S> {
         f.debug_struct("TextInputOptions")
             .field("prefix", &self.prefix)
             .field("suffix", &self.suffix)
+            .field("hidden_label", &self.hidden_label)
             .field("has_on_submit", &self.on_submit.is_some())
             .finish()
     }
@@ -411,6 +421,7 @@ impl<S> TextInputOptions<S> {
         Self {
             prefix: None,
             suffix: None,
+            hidden_label: false,
             on_submit: None,
         }
     }
@@ -426,6 +437,14 @@ impl<S> TextInputOptions<S> {
     #[must_use]
     pub fn with_suffix(mut self, suffix: impl Into<String>) -> Self {
         self.suffix = Some(suffix.into());
+        self
+    }
+
+    /// Keeps the model's label for assistive tech and agents but draws no label above the box, for
+    /// a field whose row already says what it is (e.g. a rate beside its store's name).
+    #[must_use]
+    pub const fn with_hidden_label(mut self) -> Self {
+        self.hidden_label = true;
         self
     }
 
@@ -567,6 +586,9 @@ fn render_text_input<S: 'static>(
         kit,
     );
 
+    if options.hidden_label {
+        return field_without_label(error.as_deref(), control, kit).key(id);
+    }
     field(label, description.as_deref(), error.as_deref(), control, kit).key(id)
 }
 
@@ -925,5 +947,50 @@ mod tests {
             shell_rect[0] + shell_rect[2] <= row_rect[0] + row_rect[2] + 0.5,
             "plain input must not overflow flex row right edge: shell={shell_rect:?}, row={row_rect:?}"
         );
+    }
+
+    struct LabelState {
+        shown: TextFieldModel,
+        shown_edit: TextEdit,
+        hidden: TextFieldModel,
+        hidden_edit: TextEdit,
+    }
+
+    fn label_view(state: &LabelState, _cx: &mut Cx<LabelState>) -> El {
+        let kit = Kit::neutral(false);
+        col()
+            .w_full()
+            .padding(16.0)
+            .gap(12.0)
+            .child(text_input_with_options::<LabelState>(
+                &state.shown,
+                &state.shown_edit,
+                &kit,
+                TextInputOptions::new().with_suffix("%"),
+                |s| &mut s.shown_edit,
+            ))
+            .child(text_input_with_options::<LabelState>(
+                &state.hidden,
+                &state.hidden_edit,
+                &kit,
+                TextInputOptions::new().with_suffix("%").with_hidden_label(),
+                |s| &mut s.hidden_edit,
+            ))
+    }
+
+    #[test]
+    fn a_hidden_label_draws_only_the_box() {
+        let state = LabelState {
+            shown: TextFieldModel::new("rate-shown", "Cash back at Amazon"),
+            shown_edit: TextEdit::new(""),
+            hidden: TextFieldModel::new("rate-hidden", "Cash back at Amazon"),
+            hidden_edit: TextEdit::new(""),
+        };
+        let mut rt = Runtime::new(state, label_view, (480.0, 240.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (Some((shown, _)), Some((hidden, _))) = (rt.presented("rate-shown"), rt.presented("rate-hidden")) else {
+            panic!("expected both fields laid out");
+        };
+        assert!(hidden[3] < shown[3], "no label row above the box: hidden={hidden:?}, shown={shown:?}");
     }
 }
