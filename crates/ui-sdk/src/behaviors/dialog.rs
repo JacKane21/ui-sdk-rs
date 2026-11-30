@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::behaviors::RegistryBinding;
 use crate::error::SdkError;
 use crate::policy::AgentPolicy;
-use crate::registry::{ButtonDescriptor, ComponentAdapter, ComponentHandle, ComponentSnapshot, Registry};
+use crate::registry::{ButtonDescriptor, ComponentAdapter, ComponentHandle, ComponentSnapshot, Registry, next_modal_layer};
 use crate::text::fold;
 use crate::types::{ChangeSource, ComponentKind, ComponentRef};
 
@@ -91,6 +91,8 @@ struct DialogState {
     description: Option<String>,
     row: Option<String>,
     open: bool,
+    modal: bool,
+    layer: u64,
     dismissible: bool,
     buttons: Vec<DialogButton>,
     policy: AgentPolicy,
@@ -115,6 +117,8 @@ impl Dialog {
                 description: None,
                 row: None,
                 open: false,
+                modal: true,
+                layer: 0,
                 dismissible: true,
                 buttons: Vec::new(),
                 policy: AgentPolicy::default(),
@@ -133,7 +137,22 @@ impl Dialog {
 
     #[must_use]
     pub fn with_open(self, open: bool) -> Self {
-        self.inner.lock().open = open;
+        {
+            let mut state = self.inner.lock();
+            state.open = open;
+            if open {
+                state.layer = next_modal_layer();
+            }
+        }
+        self
+    }
+
+    /// Controls whether the open dialog makes everything outside it inert to agents (default `true`).
+    ///
+    /// Register the dialog's own controls as its children so they stay reachable while it is open.
+    #[must_use]
+    pub fn with_modal(self, modal: bool) -> Self {
+        self.inner.lock().modal = modal;
         self
     }
 
@@ -267,6 +286,9 @@ impl Dialog {
             if prev != open {
                 state.open = open;
                 state.revision = state.revision.saturating_add(1);
+                if open {
+                    state.layer = next_modal_layer();
+                }
             }
             (prev, state.on_close.clone(), state.binding.clone())
         };
@@ -354,6 +376,7 @@ impl ComponentAdapter for Dialog {
             actions,
             policy: state.policy.clone(),
             revision: Some(state.revision),
+            modal_layer: (state.open && state.modal).then_some(state.layer),
             ..ComponentSnapshot::default()
         }
     }

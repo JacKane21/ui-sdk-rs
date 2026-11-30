@@ -77,6 +77,19 @@ pub struct ComponentSnapshot {
     pub policy: AgentPolicy,
     /// Optional monotonic revision/request identifier used to detect state swaps across async gates.
     pub revision: Option<u64>,
+    /// Stacking key from [`next_modal_layer`] while this component is an open modal layer.
+    ///
+    /// The highest open layer makes every component outside its subtree inert to agents, the way
+    /// a browser's modal dialog makes the rest of the page inert.
+    pub modal_layer: Option<u64>,
+}
+
+static MODAL_LAYERS: AtomicU64 = AtomicU64::new(1);
+
+/// Returns a fresh process-wide stacking key for a modal layer that is opening now.
+#[must_use]
+pub fn next_modal_layer() -> u64 {
+    MODAL_LAYERS.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Default for ComponentSnapshot {
@@ -105,6 +118,7 @@ impl Default for ComponentSnapshot {
             actions: Vec::new(),
             policy: AgentPolicy::default(),
             revision: None,
+            modal_layer: None,
         }
     }
 }
@@ -292,12 +306,14 @@ pub(crate) struct LiveEntry {
     pub policy: AgentPolicy,
     /// Outermost-to-innermost closed ancestor components with `reveals: true` hiding this entry.
     pub closed_revealing_ancestors: Vec<ComponentRef>,
+    /// True while a higher modal layer that this entry is neither nor inside is open.
+    pub inert: bool,
 }
 
 impl LiveEntry {
     #[must_use]
     pub fn is_effectively_visible(&self) -> bool {
-        self.snapshot.visible && !self.policy.hidden && self.closed_revealing_ancestors.is_empty()
+        self.snapshot.visible && !self.policy.hidden && !self.inert && self.closed_revealing_ancestors.is_empty()
     }
 }
 
@@ -657,15 +673,18 @@ impl Registry {
             let state = self.inner.state.read();
             state.components.get(r#ref).cloned()
         }?;
+        let top_modal = self.top_modal();
         let snapshot = entry.adapter.inspect();
         let policy = self.resolve_policy(entry.parent.as_ref(), &snapshot.policy);
         let closed_revealing_ancestors = self.closed_revealing_ancestors_for(entry.parent.as_ref());
+        let inert = top_modal.as_ref().is_some_and(|top| !self.within(&entry.r#ref, entry.parent.as_ref(), top));
         Some(LiveEntry {
             r#ref: entry.r#ref,
             adapter: entry.adapter,
             snapshot,
             policy,
             closed_revealing_ancestors,
+            inert,
         })
     }
 
@@ -676,21 +695,62 @@ impl Registry {
             state.order.iter().filter_map(|r| state.components.get(r).cloned()).collect()
         };
 
-        registered
+        let mut entries: Vec<(LiveEntry, Option<ComponentRef>)> = registered
             .into_iter()
             .map(|entry| {
                 let snapshot = entry.adapter.inspect();
                 let policy = self.resolve_policy(entry.parent.as_ref(), &snapshot.policy);
                 let closed_revealing_ancestors = self.closed_revealing_ancestors_for(entry.parent.as_ref());
-                LiveEntry {
+                let live = LiveEntry {
                     r#ref: entry.r#ref,
                     adapter: entry.adapter,
                     snapshot,
                     policy,
                     closed_revealing_ancestors,
-                }
+                    inert: false,
+                };
+                (live, entry.parent)
             })
-            .collect()
+            .collect();
+
+        if let Some(top) = top_modal_of(entries.iter().map(|(entry, _)| entry)) {
+            for (entry, parent) in &mut entries {
+                entry.inert = !self.within(&entry.r#ref, parent.as_ref(), &top);
+            }
+        }
+        entries.into_iter().map(|(entry, _)| entry).collect()
+    }
+
+    /// The highest open modal layer that is itself shown, if any.
+    fn top_modal(&self) -> Option<ComponentRef> {
+        top_modal_of(self.scan_all().iter())
+    }
+
+    /// Whether `r#ref` (registered under `parent`) is `root` or registered somewhere beneath it.
+    fn within(&self, r#ref: &ComponentRef, parent: Option<&ComponentRef>, root: &ComponentRef) -> bool {
+        if r#ref == root {
+            return true;
+        }
+        let state = self.inner.state.read();
+        let mut cursor = parent.cloned();
+        let mut hops = 0usize;
+        while let Some(current) = cursor {
+            if &current == root {
+                return true;
+            }
+            if hops >= MAX_ANCESTOR_DEPTH {
+                return false;
+            }
+            hops += 1;
+            cursor = if let Some(scope) = state.scopes.get(&current) {
+                scope.parent.clone()
+            } else if let Some(tomb) = state.tombstones.get(&current) {
+                tomb.parent.clone()
+            } else {
+                state.components.get(&current).and_then(|comp| comp.parent.clone())
+            };
+        }
+        false
     }
 
     /// Returns retired `offPage` component snapshots in retirement order.
@@ -714,6 +774,14 @@ impl Registry {
     pub fn live_count(&self) -> usize {
         self.inner.state.read().components.len()
     }
+}
+
+fn top_modal_of<'a>(entries: impl Iterator<Item = &'a LiveEntry>) -> Option<ComponentRef> {
+    entries
+        .filter(|entry| entry.snapshot.visible && !entry.policy.hidden)
+        .filter_map(|entry| entry.snapshot.modal_layer.map(|layer| (layer, &entry.r#ref)))
+        .max_by_key(|(layer, _)| *layer)
+        .map(|(_, r)| r.clone())
 }
 
 /// Converts a live entry into its wire [`AgentComponent`] representation with redaction applied.

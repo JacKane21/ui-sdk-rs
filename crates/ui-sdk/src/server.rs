@@ -258,9 +258,13 @@ async fn read_limited_body(body: Incoming) -> Result<Bytes, SdkError> {
 
 async fn dispatch(method: &str, input: Value, state: &ServerState) -> Result<Value, SdkError> {
     match method {
-        "snapshot" => Ok(serde_json::to_value(state.bridge.snapshot())?),
+        "snapshot" => {
+            state.bridge.settle().await;
+            Ok(serde_json::to_value(state.bridge.snapshot())?)
+        }
         "query" => {
             let query: Query = serde_json::from_value(input)?;
+            state.bridge.settle().await;
             let found = state.bridge.query(query)?;
             Ok(serde_json::to_value(found)?)
         }

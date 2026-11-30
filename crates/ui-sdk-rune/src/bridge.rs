@@ -135,6 +135,13 @@ impl<S: 'static> UiThreadDispatcher<S> {
 
 type SyncFn<S> = Arc<dyn Fn(&mut S, &mut Tx) + Send + Sync>;
 
+type ReadyFn<S> = Arc<dyn Fn(&S) -> bool + Send + Sync>;
+
+/// Longest one agent settle waits for [`RuneAgentBridge::with_settle_until`] to report ready.
+pub const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+const SETTLE_POLL: std::time::Duration = std::time::Duration::from_millis(16);
+
 type PictureBuilder<S> = Box<dyn FnOnce(UiThreadDispatcher<S>, Option<SyncFn<S>>, mpsc::Sender<CaptureRequest>) -> PictureHandler>;
 
 type CaptureJob = Box<dyn FnOnce(&mut OffscreenCapturer) -> Result<Vec<u8>, RuneBridgeError> + Send>;
@@ -192,6 +199,7 @@ pub struct RuneAgentBridge<S: 'static> {
     bridge: AgentBridge,
     server_config: AgentServerConfig,
     on_sync: Option<SyncFn<S>>,
+    ready: Option<ReadyFn<S>>,
     picture_builder: Option<PictureBuilder<S>>,
     handle_signals: bool,
     #[cfg(test)]
@@ -205,6 +213,7 @@ impl<S: 'static> RuneAgentBridge<S> {
             bridge,
             server_config,
             on_sync: None,
+            ready: None,
             picture_builder: None,
             handle_signals: true,
             #[cfg(test)]
@@ -231,6 +240,14 @@ impl<S: 'static> RuneAgentBridge<S> {
     #[must_use]
     pub fn with_sync(mut self, f: impl Fn(&mut S, &mut Tx) + Send + Sync + 'static) -> Self {
         self.on_sync = Some(Arc::new(f));
+        self
+    }
+
+    /// Makes each agent settle also wait (up to [`SETTLE_LIMIT`]) until `ready` holds after a sync,
+    /// for apps whose page fills in from work the UI thread started, such as host calls.
+    #[must_use]
+    pub fn with_settle_until(mut self, ready: impl Fn(&S) -> bool + Send + Sync + 'static) -> Self {
+        self.ready = Some(Arc::new(ready));
         self
     }
 
@@ -300,6 +317,36 @@ impl<S: 'static> RuneAgentBridge<S> {
         } else {
             None
         };
+
+        // Agent steps run on the server thread while the UI applies their effects on its own: each
+        // step, snapshot and query waits for a UI-thread round trip that runs the sync hook after
+        // every update queued so far (including the subscription syncs below).
+        let dispatcher_for_settle = dispatcher.clone();
+        let sync_for_settle = self.on_sync.clone();
+        let ready_for_settle = self.ready.clone();
+        self.bridge.set_settle(Arc::new(move || {
+            let dispatcher = dispatcher_for_settle.clone();
+            let sync = sync_for_settle.clone();
+            let ready = ready_for_settle.clone();
+            Box::pin(async move {
+                let deadline = tokio::time::Instant::now() + SETTLE_LIMIT;
+                loop {
+                    let (sync, ready) = (sync.clone(), ready.clone());
+                    let settled = dispatcher
+                        .call(move |state, tx| {
+                            if let Some(sync) = sync {
+                                sync(state, tx);
+                            }
+                            ready.is_none_or(|ready| ready(state))
+                        })
+                        .await;
+                    if settled.unwrap_or(true) || tokio::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    tokio::time::sleep(SETTLE_POLL).await;
+                }
+            })
+        }));
 
         // Keep the live Rune window synchronized and redrawn on every registry change.
         let dispatcher_for_sub = dispatcher.clone();

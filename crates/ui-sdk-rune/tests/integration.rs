@@ -619,7 +619,6 @@ async fn ergonomic_widget_options_render_and_preserve_agent_semantics() {
     let price = TextFieldModel::new("target-price", "Target price").with_value("249.00");
     let pw = PasswordFieldModel::new("store-pw", "Store password");
     let order_dlg = Dialog::new("order-details", "Order #42")
-        .with_open(true)
         .with_button(DialogButton::new("Close").closes_dialog(true))
         .with_button(DialogButton::new("Save").primary(true).closes_dialog(true));
 
@@ -637,6 +636,13 @@ async fn ergonomic_widget_options_render_and_preserve_agent_semantics() {
     assert!(snap.iter().any(|c| c.label.as_deref() == Some("Show browser")));
     assert!(snap.iter().any(|c| c.label.as_deref() == Some("Watch iPhone 16")));
     assert!(snap.iter().any(|c| c.label.as_deref() == Some("Clear Amazon: stopped")));
+
+    // The open modal dialog makes the page behind it inert, like a browser's modal `<dialog>`.
+    order_dlg.open(ui_sdk::ChangeSource::Programmatic);
+    let snap = bridge.snapshot();
+    let live: Vec<_> = snap.iter().filter(|c| c.off_page.is_none()).collect();
+    assert_eq!(live.len(), 1, "only the open dialog stays reachable: {live:?}");
+    assert_eq!(live[0].label.as_deref(), Some("Order #42"));
 
     let state = ErgonomicsState {
         show_btn,

@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use crate::behaviors::RegistryBinding;
 use crate::error::SdkError;
 use crate::policy::AgentPolicy;
-use crate::registry::{ButtonDescriptor, ComponentAdapter, ComponentHandle, ComponentSnapshot, Registry};
+use crate::registry::{ButtonDescriptor, ComponentAdapter, ComponentHandle, ComponentSnapshot, Registry, next_modal_layer};
 use crate::text::fold;
 use crate::types::{ChangeSource, ComponentKind, ComponentRef};
 
@@ -56,6 +56,7 @@ impl ConfirmRequest {
 
 struct QueuedConfirm {
     id: u64,
+    layer: u64,
     request: ConfirmRequest,
     responder: Option<oneshot::Sender<bool>>,
 }
@@ -138,7 +139,12 @@ impl ConfirmController {
             let was_open = !state.queue.is_empty();
             state.next_id = state.next_id.saturating_add(1);
             let id = state.next_id;
-            state.queue.push_back(QueuedConfirm { id, request, responder: Some(tx) });
+            state.queue.push_back(QueuedConfirm {
+                id,
+                layer: next_modal_layer(),
+                request,
+                responder: Some(tx),
+            });
             (was_open, state.binding.clone())
         };
         if !was_open && let Some(binding) = binding {
@@ -248,6 +254,7 @@ impl ComponentAdapter for ConfirmController {
             actions,
             policy: state.policy.clone(),
             revision,
+            modal_layer: front.map(|q| q.layer),
             ..ComponentSnapshot::default()
         }
     }

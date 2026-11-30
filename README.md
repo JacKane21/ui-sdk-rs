@@ -15,11 +15,15 @@ Headless Rust UI state machines, a semantic component registry, and a localhost 
 | --- | --- |
 | `POST /snapshot` | Lists visible components (capped at 100, preserving open overlays) plus retired `offPage` state. |
 | `POST /query` | Searches by `text`, `within`, or `kind` without opening closed popups. |
-| `POST /act` | Executes steps sequentially under `ChangeSource::Agent`, auto-revealing closed disclosures, and returns per-step diffs, `appeared`, and updated `values`. |
+| `POST /act` | Executes steps sequentially under `ChangeSource::Agent`, auto-revealing closed disclosures, settling the UI after each step, and returns per-step diffs, `appeared`, and updated `values`. |
 | `POST /changes` | Drains buffered human-originated changes (`ChangeSource::Agent` excluded). |
 | `POST /tools` | Returns JSON Schema tool definitions (`snapshot`, `act`, `query`). |
 | `POST /call` | Optional host RPC handler (`{ "name", "input" }`). |
 | `POST /picture` | Optional PNG capture handler writing to an absolute `.png` path. |
+
+`act` steps, `snapshot`, and `query` wait for the bridge's settle hook (`AgentBridge::set_settle`) so a step sees the page the previous one produced. `RuneAgentBridge` installs one that runs the `with_sync` hook on the UI thread, and `with_settle_until` adds an app readiness check (for example, no page load in flight), capped at `SETTLE_LIMIT`.
+
+An open `Dialog` or `ConfirmController` is a modal layer: the most recently opened one makes every component outside its subtree inert to agents, as a browser's modal dialog does. Register a dialog's controls as its children (`register_child`) so they stay reachable; `Dialog::with_modal(false)` opts out.
 
 ## Safety Gates
 

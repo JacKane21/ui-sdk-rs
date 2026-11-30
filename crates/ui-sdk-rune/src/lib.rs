@@ -3,7 +3,7 @@ pub mod error;
 pub mod picture;
 pub mod widgets;
 
-pub use bridge::{AttachedRuneApp, BridgeGuard, RuneAgentBridge, UiThreadDispatcher};
+pub use bridge::{AttachedRuneApp, BridgeGuard, RuneAgentBridge, SETTLE_LIMIT, UiThreadDispatcher};
 pub use error::RuneBridgeError;
 pub use picture::{CaptureOptions, OffscreenCapturer, encode_rgba_png, render_view_png};
 pub use widgets::{

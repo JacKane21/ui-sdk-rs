@@ -42,6 +42,13 @@ pub type AllowFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 /// The [`CancellationToken`] is cancelled if the wait times out so a confirmation UI can close.
 pub type AllowFn = Arc<dyn Fn(AgentAction, CancellationToken) -> AllowFuture + Send + Sync>;
 
+/// Boxed future returned by [`SettleFn`].
+pub type SettleFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Waits until the UI has applied every change made so far, so the registry describes the page as
+/// it now is (the native counterpart of waiting for the browser to render a frame).
+pub type SettleFn = Arc<dyn Fn() -> SettleFuture + Send + Sync>;
+
 /// Wraps a synchronous closure as an [`AllowFn`].
 #[must_use]
 pub fn allow_sync<F>(f: F) -> AllowFn
@@ -81,6 +88,7 @@ struct AgentBridgeInner {
     allow: Option<AllowFn>,
     timeout: Duration,
     turn_lock: AsyncMutex<()>,
+    settle: SyncMutex<Option<SettleFn>>,
     changes_buf: Arc<SyncMutex<VecDeque<ObservedChange>>>,
     _changes_sub: Subscription,
 }
@@ -130,9 +138,26 @@ impl AgentBridge {
                 allow,
                 timeout,
                 turn_lock: AsyncMutex::new(()),
+                settle: SyncMutex::new(None),
                 changes_buf,
                 _changes_sub: sub,
             }),
+        }
+    }
+
+    /// Installs the hook [`AgentBridge::settle`] awaits, replacing any earlier one.
+    ///
+    /// UI frameworks that apply registry changes on their own thread install one so `act` steps,
+    /// `snapshot` and `query` see the page the previous step produced.
+    pub fn set_settle(&self, settle: SettleFn) {
+        *self.inner.settle.lock() = Some(settle);
+    }
+
+    /// Waits for the installed [`SettleFn`], if any, to report the UI caught up.
+    pub async fn settle(&self) {
+        let settle = self.inner.settle.lock().clone();
+        if let Some(settle) = settle {
+            settle().await;
         }
     }
 
@@ -280,6 +305,7 @@ impl AgentBridge {
     /// Runs steps sequentially under [`ChangeSource::Agent`], stopping at the first error.
     pub async fn act(&self, steps: Vec<AgentStep>) -> ActResult {
         let _guard = self.inner.turn_lock.lock().await;
+        self.settle().await;
         let before = self.capture_page();
         let mut step_logs = Vec::new();
         let mut touched = HashSet::new();
@@ -287,7 +313,9 @@ impl AgentBridge {
 
         for (index, step) in steps.into_iter().enumerate() {
             let prior = self.capture_page();
-            match self.perform_step(step).await {
+            let performed = self.perform_step(step).await;
+            self.settle().await;
+            match performed {
                 Ok((resolved_ref, result)) => {
                     touched.insert(resolved_ref.clone());
                     let diff = self.diff_since(&prior, &resolved_ref, false);
@@ -557,7 +585,7 @@ impl AgentBridge {
             Err(SdkError::NotFound(not_found_msg)) => {
                 let revealable: Vec<&LiveEntry> = all_entries
                     .iter()
-                    .filter(|entry| !entry.policy.hidden && entry.snapshot.visible && !entry.closed_revealing_ancestors.is_empty())
+                    .filter(|entry| !entry.policy.hidden && !entry.inert && entry.snapshot.visible && !entry.closed_revealing_ancestors.is_empty())
                     .collect();
                 if revealable.is_empty() {
                     return Err(SdkError::NotFound(not_found_msg));
@@ -606,6 +634,7 @@ impl AgentBridge {
                         return Err(SdkError::Disabled(format!("{} {} is disabled now.", fresh_ancestor.snapshot.kind, fresh_ancestor.r#ref)));
                     }
                     fresh_ancestor.adapter.invoke("setOpen", &[Value::Bool(true)], ChangeSource::Agent)?;
+                    self.settle().await;
                 }
 
                 let Some(revealed) = self.inner.registry.entry_for(&matched.r#ref) else {
