@@ -1,4 +1,5 @@
 pub mod actions;
+pub(crate) mod chrome;
 pub mod feedback;
 pub mod inputs;
 pub mod navigation;
@@ -25,4 +26,4 @@ pub use feedback::{meter, progress};
 pub use inputs::{PasswordFieldModel, TextFieldModel, TextInputOptions, field, number_input, otp_input, password_input, password_input_with_options, text_input, text_input_with_options};
 pub use navigation::{collapsible, scroll_area, separator, tabs, virtual_list};
 pub use overlays::{DialogOptions, confirm_dialog, dialog, dialog_with_options, menu, popover, toast_region, tooltip};
-pub use selection::{CheckboxModel, ToggleChipsLook, autocomplete, checkbox, radio_group, segmented_control, select, switch, toggle_chips};
+pub use selection::{CheckboxModel, SegmentedOptions, ToggleChipsLook, autocomplete, checkbox, radio_group, segmented_control, segmented_control_with_options, select, switch, toggle_chips};

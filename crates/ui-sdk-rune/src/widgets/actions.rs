@@ -2,11 +2,12 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rune::{El, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, State};
+use rune_kit::{ButtonVariant, ControlSize, Kit, Spinner};
 use serde_json::Value;
 use ui_sdk::{AgentPolicy, ChangeSource, ComponentAdapter, ComponentHandle, ComponentKind, ComponentRef, ComponentSnapshot, Registry, SdkError, WorkAction};
 
 use super::Binding;
+use super::chrome::{TxHandler, button_label_text, render_styled_button};
 
 type PressHandler = Arc<dyn Fn(ChangeSource) -> Result<Value, SdkError> + Send + Sync>;
 
@@ -203,28 +204,32 @@ pub fn button_with_text<S: 'static>(model: &ButtonModel, display_text: impl Into
 fn render_button<S: 'static>(model: &ButtonModel, visible_override: Option<String>, kit: &Kit, variant: ButtonVariant) -> El {
     let id = model.id();
     let accessible_label = model.label();
-    let visible_label = visible_override.or_else(|| model.display_label()).filter(|s| !s.is_empty());
+    let visible_label = visible_override.or_else(|| model.display_label()).filter(|s| !s.is_empty()).unwrap_or_else(|| accessible_label.clone());
     let disabled = model.is_disabled();
     let m = model.clone();
 
-    let mut btn = Button::new(accessible_label.clone()).variant(variant).control_size(ControlSize::Large);
-    if let Some(visible) = visible_label
-        && visible != accessible_label
-    {
-        btn = btn.label_with(move |font, ink| text(visible).key("label").font(font).color(ink));
-    }
-    if disabled {
-        btn = btn.state(State::Disabled);
+    let on_press: Option<TxHandler<S>> = if disabled {
+        None
     } else {
-        btn = btn.on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+        Some(Box::new(move |_s: &mut S, tx: &mut Tx| {
             let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
             let _ = m.press(source);
-        });
-    }
-    btn.build(kit).key(id)
+        }))
+    };
+
+    render_styled_button::<S>(
+        accessible_label,
+        move |font, ink| button_label_text(visible_label, font, ink),
+        kit,
+        variant,
+        ControlSize::Large,
+        disabled,
+        on_press,
+    )
+    .key(id)
 }
 
-/// Renders a [`WorkAction`] using [`rune_kit::Button`] with pending spinner, disabled lock,
+/// Renders a [`WorkAction`] using a flat styled button with pending spinner, disabled lock,
 /// and inline error text.
 #[must_use]
 pub fn work_button<S: 'static>(action: &WorkAction, kit: &Kit, variant: ButtonVariant, on_user_press: impl Fn(&mut S, &mut Tx) + 'static) -> El {
@@ -248,25 +253,28 @@ fn render_work_button<S: 'static>(action: &WorkAction, visible_override: Option<
     let key = snap.id;
 
     let btn_el = if pending {
-        let spinner = Spinner::new().size(14.0).color(kit.c.text_base).build(kit);
+        let spinner = Spinner::new().size(14.0).color(kit.c.text_muted).build(kit);
         let text_label = format!("{visible_label}…");
-        Button::new(accessible_label)
-            .variant(ButtonVariant::Loading)
-            .control_size(ControlSize::Large)
-            .state(State::Disabled)
-            .label_with(move |font, ink| row().gap(6.0).center_y().child(spinner).child(text(text_label).font(font).color(ink)))
-            .build(kit)
+        render_styled_button::<S>(
+            accessible_label,
+            move |font, ink| row().gap(6.0).center_y().child(spinner).child(text(text_label).font(font).color(ink)),
+            kit,
+            ButtonVariant::Loading,
+            ControlSize::Large,
+            true,
+            None,
+        )
     } else {
-        let mut btn = Button::new(accessible_label.clone()).variant(variant).control_size(ControlSize::Large);
-        if visible_label != accessible_label {
-            btn = btn.label_with(move |font, ink| text(visible_label).key("label").font(font).color(ink));
-        }
-        if disabled {
-            btn = btn.state(State::Disabled);
-        } else {
-            btn = btn.on_press_tx(on_user_press);
-        }
-        btn.build(kit)
+        let on_press: Option<TxHandler<S>> = if disabled { None } else { Some(Box::new(on_user_press)) };
+        render_styled_button::<S>(
+            accessible_label,
+            move |font, ink| button_label_text(visible_label, font, ink),
+            kit,
+            variant,
+            ControlSize::Large,
+            disabled,
+            on_press,
+        )
     };
 
     let mut container = col().key(key).gap(4.0).items_start().child(btn_el);
@@ -388,5 +396,40 @@ mod tests {
 
         short_btn.set_display_label(None);
         assert_eq!(short_btn.display_label(), None);
+    }
+
+    #[test]
+    fn button_chrome_keeps_secondary_strictly_neutral_and_disabled_primary_distinct() {
+        use rune::oklch;
+
+        use crate::widgets::chrome;
+
+        for dark in [false, true] {
+            let mut kit = Kit::neutral(dark);
+            // Simulate a green-accented brand theme (like 3BG).
+            kit.c.bg_accent = oklch(0.60, 0.16, 150.0);
+            kit.c.bg_contrast = oklch(0.60, 0.16, 150.0);
+            kit.c.text_contrast = rune::Color::WHITE;
+
+            // Secondary variants must be strictly neutral (zero chroma) with visible 1px border.
+            for variant in [ButtonVariant::Neutral, ButtonVariant::Outline, ButtonVariant::Ghost] {
+                let c = chrome::button_chrome(&kit, variant, false);
+                let fill_lab = c.fill.to_oklab();
+                let chroma = fill_lab[1].hypot(fill_lab[2]);
+                assert!(chroma < 0.005, "secondary {variant:?} (dark={dark}) must be neutral, got chroma={chroma}");
+                let border = c.border.expect("secondary button must carry a visible border");
+                assert!(border.a >= 0.10, "secondary {variant:?} (dark={dark}) border alpha must be visible, got {}", border.a);
+            }
+
+            // Disabled primary must be muted neutral (never green-on-green or looking enabled).
+            let enabled_primary = chrome::button_chrome(&kit, ButtonVariant::Contrast, false);
+            let disabled_primary = chrome::button_chrome(&kit, ButtonVariant::Contrast, true);
+            let dis_lab = disabled_primary.fill.to_oklab();
+            let dis_chroma = dis_lab[1].hypot(dis_lab[2]);
+            assert!(dis_chroma < 0.005, "disabled primary (dark={dark}) must be neutral muted, got chroma={dis_chroma}");
+            assert_ne!(enabled_primary.fill, disabled_primary.fill);
+            let ink_delta = (disabled_primary.ink.to_oklab()[0] - dis_lab[0]).abs();
+            assert!(ink_delta >= 0.25, "disabled primary text must remain legible (dark={dark}): delta={ink_delta:.3}");
+        }
     }
 }

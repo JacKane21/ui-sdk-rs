@@ -2,10 +2,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use rune::{El, TextEdit, Tx, col, el, row, text};
+use rune::{El, TextEdit, TextStyle, Tx, col, el, row, text};
 use rune_kit::{
-    Checkbox, Field, Kit, RadioGroup as KitRadioGroup, RadioItem as KitRadioItem, SegmentedControl as KitSegmented, Select as KitSelect, SelectAppearance, Spinner, State, Switch as KitSwitch,
-    TextInput as KitTextInput,
+    Checkbox, Field, FieldMetrics, Kit, RadioGroup as KitRadioGroup, RadioItem as KitRadioItem, SegmentedMetrics, Select as KitSelect, SelectAppearance, Spinner, State, TextInput as KitTextInput,
 };
 use serde_json::Value;
 use ui_sdk::{
@@ -14,6 +13,7 @@ use ui_sdk::{
 };
 
 use super::Binding;
+use super::chrome::{self, InputShellSpec};
 
 struct CheckboxState {
     id: String,
@@ -183,7 +183,13 @@ pub fn checkbox<S: 'static>(model: &CheckboxModel, kit: &Kit) -> El {
     cb.build(kit).key(id)
 }
 
-/// Renders a [`ui_sdk::Switch`] using [`rune_kit::Switch`].
+const SWITCH_TRACK_W: f32 = 34.0;
+const SWITCH_TRACK_H: f32 = 20.0;
+const SWITCH_THUMB_SIZE: f32 = 16.0;
+const SWITCH_INSET: f32 = 2.0;
+
+/// Renders a [`ui_sdk::Switch`] with a crisp, solid circular thumb and high-contrast OFF vs ON
+/// track distinction in both light and dark modes.
 #[must_use]
 pub fn switch<S: 'static>(model: &Switch, kit: &Kit) -> El {
     let id = model.id();
@@ -192,36 +198,114 @@ pub fn switch<S: 'static>(model: &Switch, kit: &Kit) -> El {
     let description = model.description();
     let checked = model.checked();
     let disabled = model.is_disabled();
-    let m = model.clone();
+    let palette = chrome::switch_palette(kit, checked);
 
-    let mut sw = KitSwitch::new(checked);
-    match words {
-        None => {
-            sw = sw.label(label);
-        }
-        Some(None) => {
-            sw = sw.label(label).hide_label();
-        }
-        Some(Some(display_words)) => {
-            sw = sw.label(display_words);
-        }
+    let thumb_x = if checked { SWITCH_TRACK_W - SWITCH_INSET - SWITCH_THUMB_SIZE } else { SWITCH_INSET };
+    let mut thumb = el()
+        .key("thumb")
+        .size(SWITCH_THUMB_SIZE, SWITCH_THUMB_SIZE)
+        .absolute(thumb_x, SWITCH_INSET)
+        .radius(SWITCH_THUMB_SIZE * 0.5)
+        .fill(palette.thumb_fill)
+        .motion(kit.motion.control);
+    if let Some(border) = palette.thumb_border {
+        thumb = thumb.border(0.5, border);
     }
-    if let Some(desc) = description {
-        sw = sw.description(desc);
+    if let Some(shadow) = palette.thumb_shadow {
+        thumb = thumb.box_shadow(shadow);
     }
-    if disabled {
-        sw = sw.state(State::Disabled);
+
+    let mut track = el()
+        .key("control")
+        .size(SWITCH_TRACK_W, SWITCH_TRACK_H)
+        .radius(SWITCH_TRACK_H * 0.5)
+        .fill(palette.track_fill)
+        .border(1.0, palette.track_border)
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .motion(kit.motion.control)
+        .child(thumb)
+        .a11y_hidden();
+
+    if !disabled {
+        track = track.hover(palette.hover_overlay);
     } else {
-        sw = sw.on_toggle(move |_s: &mut S| {
-            m.toggle(ChangeSource::Mouse);
+        track = track.layer_opacity(0.45);
+    }
+
+    let visible_label = match words {
+        None => Some(label.clone()),
+        Some(None) => None,
+        Some(Some(display_words)) => Some(display_words),
+    };
+
+    let mut root = row().key(id).role("switch").label(label).checked(checked).gap(8.0).center_y().focusable(!disabled).disabled(disabled);
+
+    if let Some(desc) = &description {
+        root = root.description(desc.clone());
+    }
+
+    if visible_label.is_some() || description.is_some() {
+        let mut copy = col().gap(2.0).shrink().min_w(0.0).a11y_hidden();
+        if let Some(vis) = visible_label {
+            copy = copy.child(text(vis).key("label").font(kit.ty.ui).color(if disabled { kit.c.text_muted } else { kit.c.text_base }));
+        }
+        if let Some(desc) = description {
+            copy = copy.child(text(desc).key("description").font(kit.ty.small).color(kit.c.text_muted));
+        }
+        root = root.child(copy);
+    }
+
+    root = root.child(track);
+
+    if !disabled {
+        let m = model.clone();
+        root = root.on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+            let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+            m.toggle(source);
         });
     }
-    sw.build(kit).key(id)
+    root
 }
 
-/// Renders a [`ui_sdk::SegmentedControl`] with [`rune_kit::SegmentedControl`].
+/// Visual layout options for [`segmented_control_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SegmentedOptions {
+    /// Omits the visible `Field` label row above the segmented control while preserving the
+    /// accessible and agent-bridge name on the control.
+    pub hide_label: bool,
+    /// Stretches the segmented control to fill its container width with equal-width segments.
+    pub full_width: bool,
+}
+
+impl SegmentedOptions {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { hide_label: false, full_width: false }
+    }
+
+    #[must_use]
+    pub const fn with_hide_label(mut self, hide_label: bool) -> Self {
+        self.hide_label = hide_label;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_full_width(mut self, full_width: bool) -> Self {
+        self.full_width = full_width;
+        self
+    }
+}
+
+/// Renders a [`ui_sdk::SegmentedControl`] with a labelled `Field` wrapper and compact fit width.
 #[must_use]
 pub fn segmented_control<S: 'static>(model: &SegmentedControl, kit: &Kit) -> El {
+    segmented_control_with_options::<S>(model, kit, SegmentedOptions::new())
+}
+
+/// Renders a [`ui_sdk::SegmentedControl`] with configurable label visibility and width behavior,
+/// using a recessed track and an elevated active pill in both light and dark modes.
+#[must_use]
+pub fn segmented_control_with_options<S: 'static>(model: &SegmentedControl, kit: &Kit, options: SegmentedOptions) -> El {
     let snap = model.inspect();
     let id = snap.id;
     let label = snap.label.unwrap_or_else(|| "Mode".to_owned());
@@ -229,27 +313,102 @@ pub fn segmented_control<S: 'static>(model: &SegmentedControl, kit: &Kit) -> El 
     let items = model.items();
     let current = model.value();
 
-    let labels: Vec<String> = items.iter().map(|it| it.label.clone()).collect();
+    let n = items.len().max(1);
     let selected = current.as_deref().and_then(|v| items.iter().position(|it| it.value == v));
+    let palette = chrome::segmented_palette(kit);
+    let custom_metrics = kit.metrics.segmented;
+    let height = custom_metrics.map_or(30.0, |m| if m.height.is_finite() && m.height > 0.0 { m.height } else { 30.0 });
+    let padding_x = custom_metrics.map_or_else(|| SegmentedMetrics::kit(kit).padding_x, |m| m.padding_x.max(6.0));
+    let inset = custom_metrics.map_or(3.0, |m| if m.inset > 0.0 { m.inset } else { 3.0 }).min(height * 0.25);
+    let gap = custom_metrics.map_or(2.0, |m| if m.gap > 0.0 { m.gap } else { 2.0 });
+    let outer_radius = custom_metrics.map_or(kit.radius.md + 2.0, |m| m.radius);
+    let inner_h = (height - 2.0 * inset).max(16.0);
+    let inner_r = (outer_radius - inset).max(3.0);
 
-    let mut seg = KitSegmented::new(&labels, selected).label(label.clone()).fit();
-    for (idx, item) in items.iter().enumerate() {
-        if disabled || item.disabled {
-            seg = seg.segment_state(idx, State::Disabled);
-        }
+    let mut track = row()
+        .role("radiogroup")
+        .label(label.clone())
+        .focus_group()
+        .h(height)
+        .center_y()
+        .padding(inset)
+        .gap(gap)
+        .radius(outer_radius)
+        .fill(palette.track_fill)
+        .border(1.0, palette.track_border)
+        .equal_columns(n);
+
+    if options.full_width {
+        track = track.w_full().shrink().min_w(0.0);
     }
 
-    if !disabled {
-        let m = model.clone();
-        let values: Vec<String> = items.into_iter().map(|it| it.value).collect();
-        seg = seg.on_pick(move |_s: &mut S, idx: usize, _tx: &mut Tx| {
-            if let Some(val) = values.get(idx) {
-                let _ = m.select(val, ChangeSource::Mouse);
+    if let Some(sel) = selected {
+        let indicator = el()
+            .key("indicator")
+            .grid_cell(sel)
+            .w_full()
+            .h(inner_h)
+            .radius(inner_r)
+            .fill(palette.active_fill)
+            .border(1.0, palette.active_border)
+            .box_shadow(palette.active_shadow)
+            .token_motion(kit.motion.control)
+            .a11y_hidden();
+        track = track.child(indicator);
+    }
+
+    let font_inactive = TextStyle { line_height: 14.0, ..kit.ty.ui };
+    let font_active = TextStyle {
+        line_height: 14.0,
+        ..kit.ty.ui_medium
+    };
+
+    for (idx, item) in items.into_iter().enumerate() {
+        let on = selected == Some(idx);
+        let seg_disabled = disabled || item.disabled;
+        let ink = if on { palette.active_ink } else { palette.inactive_ink };
+        let font = if on { font_active } else { font_inactive };
+
+        let mut seg = row()
+            .key(format!("segment{idx}"))
+            .grid_cell(idx)
+            .role("radio")
+            .label(item.label.clone())
+            .checked(on)
+            .focusable(!seg_disabled)
+            .focus_selected(on)
+            .disabled(seg_disabled)
+            .position_in_set(idx + 1, n)
+            .w_full()
+            .h(inner_h)
+            .px(padding_x)
+            .center()
+            .radius(inner_r)
+            .focus_ring(2.0, -2.0, kit.c.border_focus)
+            .child(text(item.label).key("label").font(font).color(ink).truncate().a11y_hidden());
+
+        if seg_disabled {
+            seg = seg.layer_opacity(0.45);
+        } else {
+            if !on {
+                seg = seg.hover(palette.hover_overlay);
             }
-        });
+            let m = model.clone();
+            let val = item.value;
+            seg = seg.on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+                let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+                let _ = m.select(&val, source);
+            });
+        }
+
+        track = track.child(seg);
     }
 
-    Field::new().label(label).control(seg.build(kit)).build(kit).key(id)
+    if options.hide_label {
+        track.key(id)
+    } else {
+        Field::new().label(label).control(track).build(kit).shrink().min_w(0.0).key(id)
+    }
 }
 
 /// Renders a [`ui_sdk::Select`] using [`rune_kit::Select`], pushing open popups into `overlays`.
@@ -265,6 +424,7 @@ pub fn select<S: 'static>(model: &Select, kit: &Kit, overlays: &mut Vec<El>) -> 
 
     let labels: Vec<String> = options.iter().map(|opt| opt.label.clone()).collect();
     let current_label = current_val.as_deref().and_then(|v| options.iter().find(|opt| opt.value == v).map(|opt| opt.label.as_str()));
+    let tuned_kit = chrome::select_kit(kit);
 
     let mut sel = KitSelect::new(id.clone(), &labels)
         .appearance(SelectAppearance::Field)
@@ -292,12 +452,12 @@ pub fn select<S: 'static>(model: &Select, kit: &Kit, overlays: &mut Vec<El>) -> 
             });
     }
 
-    let trigger = sel.build(kit, overlays);
-    Field::new().label(label).control(trigger).build(kit).key(id)
+    let trigger = sel.build(&tuned_kit, overlays).min_w(0.0);
+    Field::new().label(label).control(trigger).build(kit).shrink().min_w(0.0).key(id)
 }
 
-/// Renders a [`ui_sdk::Autocomplete`] with a [`rune_kit::TextInput`] and dropdown list of filtered
-/// options pushed onto `overlays` when open.
+/// Renders a [`ui_sdk::Autocomplete`] with a crisp bordered [`rune_kit::TextInput`] and dropdown
+/// list of filtered options pushed onto `overlays` when open.
 #[must_use]
 pub fn autocomplete<S: 'static>(model: &Autocomplete, edit: &TextEdit, kit: &Kit, overlays: &mut Vec<El>, lens: impl for<'a> Fn(&'a mut S) -> &'a mut TextEdit + Copy + 'static) -> El {
     let snap = model.inspect();
@@ -306,6 +466,10 @@ pub fn autocomplete<S: 'static>(model: &Autocomplete, edit: &TextEdit, kit: &Kit
     let disabled = snap.disabled;
     let open = model.is_open();
     let placeholder = snap.state.get("placeholder").and_then(Value::as_str).unwrap_or("Filter…").to_owned();
+
+    let metrics = kit.metrics.field.unwrap_or_else(|| FieldMetrics::kit(kit));
+    let height = metrics.height.max(kit.ty.ui_compact.line_px() + 12.0);
+    let focused = edit.focused && !disabled;
 
     let m_change = model.clone();
     let m_focus = model.clone();
@@ -327,14 +491,17 @@ pub fn autocomplete<S: 'static>(model: &Autocomplete, edit: &TextEdit, kit: &Kit
 
     if open && !disabled {
         let filtered = model.filtered_options();
+        let [s1, s2] = chrome::popup_shadows(kit);
         let mut list = col()
             .key(format!("{id}-popup"))
             .w(280.0)
             .padding(4.0)
             .gap(2.0)
             .radius(kit.radius.md)
-            .fill(kit.c.layer_01)
-            .border(1.0, kit.c.border_base);
+            .fill(chrome::popup_surface(kit))
+            .border(1.0, chrome::popup_border(kit))
+            .box_shadow(s1)
+            .box_shadow(s2);
 
         if filtered.is_empty() {
             list = list.child(el().px(10.0).py(6.0).child(text("No matches").font(kit.ty.small).color(kit.c.text_muted)));
@@ -365,7 +532,21 @@ pub fn autocomplete<S: 'static>(model: &Autocomplete, edit: &TextEdit, kit: &Kit
         overlays.push(list);
     }
 
-    Field::new().label(label).control(input.build(kit)).build(kit).key(id)
+    let control = chrome::wrap_input_shell(
+        InputShellSpec {
+            key: "autocomplete-input",
+            height,
+            radius: metrics.radius,
+            padding_x: metrics.padding_x,
+            focused,
+            invalid: false,
+            disabled,
+        },
+        input.plain().height(height).build(kit),
+        None,
+        kit,
+    );
+    Field::new().label(label).control(control).build(kit).shrink().min_w(0.0).key(id)
 }
 
 /// Renders a [`ui_sdk::RadioGroup`] using [`rune_kit::RadioGroup`], displaying a spinner when an option is busy.
@@ -532,4 +713,138 @@ pub fn toggle_chips<S: 'static>(model: &ToggleGroup, kit: &Kit, look: ToggleChip
     }
 
     Field::new().label(label).control(container).build(kit).key(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Cx, El, Env, Runtime, col, el};
+    use rune_kit::Kit;
+    use ui_sdk::{OptionItem, SegmentedControl, Switch};
+
+    use super::{SegmentedOptions, segmented_control, segmented_control_with_options, switch};
+    use crate::widgets::chrome;
+
+    struct SelectionTestState {
+        sw_off: Switch,
+        sw_on: Switch,
+        seg_default: SegmentedControl,
+        seg_headless: SegmentedControl,
+        dark: bool,
+    }
+
+    fn selection_view(state: &SelectionTestState, _cx: &mut Cx<SelectionTestState>) -> El {
+        let kit = Kit::neutral(state.dark);
+        col()
+            .w_full()
+            .padding(16.0)
+            .gap(12.0)
+            .child(switch::<SelectionTestState>(&state.sw_off, &kit))
+            .child(switch::<SelectionTestState>(&state.sw_on, &kit))
+            .child(segmented_control::<SelectionTestState>(&state.seg_default, &kit))
+            .child(el().key("full-width-host").w(400.0).child(segmented_control_with_options::<SelectionTestState>(
+                &state.seg_headless,
+                &kit,
+                SegmentedOptions::new().with_hide_label(true).with_full_width(true),
+            )))
+    }
+
+    #[test]
+    fn switch_contrast_and_segmented_options_hide_label_and_full_width() {
+        let light = Kit::neutral(false);
+        let dark = Kit::neutral(true);
+
+        // Dark OFF thumb must be subdued (not blazing white), while dark ON thumb is crisp white.
+        let dark_off = chrome::switch_palette(&dark, false);
+        let dark_on = chrome::switch_palette(&dark, true);
+        assert!(
+            dark_off.thumb_fill.to_oklab()[0] < 0.72,
+            "dark OFF thumb must be muted rather than blazing white: {:?}",
+            dark_off.thumb_fill
+        );
+        assert!(dark_on.thumb_fill.to_oklab()[0] > 0.92, "dark ON thumb must be crisp white: {:?}", dark_on.thumb_fill);
+        assert_ne!(dark_off.track_fill, dark_on.track_fill);
+
+        // Light OFF track must be visibly darker than white so the white thumb stands out clearly.
+        let light_off = chrome::switch_palette(&light, false);
+        let light_on = chrome::switch_palette(&light, true);
+        assert!(
+            light_off.track_fill.to_oklab()[0] < 0.90,
+            "light OFF track must be clearly neutral grey, not white-on-white: {:?}",
+            light_off.track_fill
+        );
+        assert!(light_off.thumb_fill.to_oklab()[0] > 0.97);
+        assert_ne!(light_off.track_fill, light_on.track_fill);
+
+        // SegmentedOptions builders.
+        let opts = SegmentedOptions::new().with_hide_label(true).with_full_width(true);
+        assert!(opts.hide_label);
+        assert!(opts.full_width);
+
+        let sw_off = Switch::new("sw-off", "Auto-buy", false);
+        let sw_on = Switch::new("sw-on", "Notifications", true);
+        let seg_default = SegmentedControl::new(
+            "seg-default",
+            "Delivery",
+            vec![OptionItem::new("ship", "Shipping"), OptionItem::new("pickup", "Pickup")],
+            Some("ship".to_owned()),
+        );
+        let seg_headless = SegmentedControl::new(
+            "seg-headless",
+            "View mode",
+            vec![OptionItem::new("all", "All"), OptionItem::new("active", "Active"), OptionItem::new("paused", "Paused")],
+            Some("active".to_owned()),
+        );
+
+        let state = SelectionTestState {
+            sw_off: sw_off.clone(),
+            sw_on,
+            seg_default,
+            seg_headless: seg_headless.clone(),
+            dark: true,
+        };
+
+        let mut rt = Runtime::new(state, selection_view, (560.0, 420.0), Env::new(true, 1.0));
+        rt.frame(1.0);
+
+        // Full-width segmented control stretches to its 400pt container width.
+        let Some((headless_rect, _)) = rt.presented("seg-headless") else {
+            panic!("expected seg-headless presented rect");
+        };
+        assert!(
+            (headless_rect[2] - 400.0).abs() < 1.5,
+            "full_width segmented control must stretch to container width (400pt), got {}",
+            headless_rect[2]
+        );
+        // Compact fit segmented control stays narrower than 400pt.
+        let Some((default_rect, _)) = rt.presented("seg-default") else {
+            panic!("expected seg-default presented rect");
+        };
+        assert!(
+            default_rect[3] > headless_rect[3],
+            "default segmented control with visible Field label should be taller than hide_label segmented control"
+        );
+
+        // Accessible radiogroup name is preserved even with hide_label: true.
+        let tree = rt.accessibility_tree();
+        let names: Vec<&str> = tree.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+        assert!(names.contains(&"View mode"), "hide_label segmented control must preserve accessible name: {names:?}");
+        assert!(names.contains(&"Auto-buy"), "switch must preserve accessible name: {names:?}");
+
+        // Clicking the OFF switch toggles it ON.
+        let Some((sx, sy)) = rt.find("sw-off") else {
+            panic!("expected sw-off coordinates");
+        };
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert!(sw_off.checked(), "clicking sw-off must toggle it ON");
+
+        // Clicking a segment in the headless full-width segmented control updates selection.
+        let target_x = headless_rect[0] + headless_rect[2] * 0.85;
+        let target_y = headless_rect[1] + headless_rect[3] * 0.5;
+        rt.pointer_down(target_x, target_y);
+        rt.pointer_up(target_x, target_y);
+        rt.frame(0.0);
+        assert_eq!(seg_headless.value().as_deref(), Some("paused"));
+    }
 }

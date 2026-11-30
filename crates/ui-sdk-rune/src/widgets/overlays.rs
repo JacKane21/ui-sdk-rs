@@ -1,27 +1,33 @@
 use std::fmt;
 
-use rune::{El, Tx, col, el, row, text};
+use rune::{Color, El, Tx, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog as KitDialog, DialogMetrics, Kit, Menu as KitMenu, MenuItem as KitMenuItem, Popover as KitPopover, State, Toast as KitToast,
-    ToastRegion as KitToastRegion, Tooltip as KitTooltip,
+    ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu as KitMenu, MenuItem as KitMenuItem, Popover as KitPopover, State, Toast as KitToast, ToastRegion as KitToastRegion,
+    Tooltip as KitTooltip,
 };
 use ui_sdk::{ChangeSource, ComponentAdapter, ConfirmController, Dialog, Menu, Popover, ToastQueue};
 
+use super::chrome::{self, TxHandler, button_label_text, render_styled_button};
+
 const DEFAULT_DIALOG_WIDTH: f32 = 480.0;
+const DEFAULT_DIALOG_PADDING: f32 = 20.0;
 
 type DialogSubmitHandler<S> = Box<dyn Fn(&mut S, &mut Tx) + 'static>;
 
-/// Configurable width, header visibility, body padding, and Enter-to-submit options for
-/// [`dialog_with_options`].
+/// Configurable width, header visibility, body padding, backdrop scrim, and Enter-to-submit
+/// options for [`dialog_with_options`].
 pub struct DialogOptions<S = ()> {
     /// Maximum width of the dialog panel in points (`None` keeps the 480 pt default).
     pub max_width: Option<f32>,
     /// Omits the built-in title/description/close header row so dialogs with bespoke headers
     /// do not render a redundant title band above their own header.
     pub hide_header: bool,
-    /// Optional uniform body padding in points (`None` uses the kit's dialog padding; `Some(0.0)`
+    /// Optional uniform body padding in points (`None` uses the dialog padding; `Some(0.0)`
     /// allows full-bleed custom headers and content).
     pub body_padding: Option<f32>,
+    /// Optional backdrop scrim color (`None` uses a clean subtle light scrim or darkened dark
+    /// scrim automatically matched to `kit.dark`).
+    pub scrim: Option<Color>,
     /// When `true` (default), pressing Enter submits the dialog via `on_submit` (if set) or the
     /// primary enabled footer button unless a focused input intercepts Enter with its own handler.
     pub submit_on_enter: bool,
@@ -40,6 +46,7 @@ impl<S> fmt::Debug for DialogOptions<S> {
             .field("max_width", &self.max_width)
             .field("hide_header", &self.hide_header)
             .field("body_padding", &self.body_padding)
+            .field("scrim", &self.scrim)
             .field("submit_on_enter", &self.submit_on_enter)
             .field("has_on_submit", &self.on_submit.is_some())
             .finish()
@@ -53,6 +60,7 @@ impl<S> DialogOptions<S> {
             max_width: None,
             hide_header: false,
             body_padding: None,
+            scrim: None,
             submit_on_enter: true,
             on_submit: None,
         }
@@ -76,6 +84,18 @@ impl<S> DialogOptions<S> {
         self
     }
 
+    /// Overrides the modal backdrop scrim color.
+    #[must_use]
+    pub const fn with_scrim(mut self, scrim: Color) -> Self {
+        self.scrim = Some(scrim);
+        self
+    }
+
+    #[must_use]
+    pub const fn scrim(&self) -> Option<Color> {
+        self.scrim
+    }
+
     #[must_use]
     pub const fn with_submit_on_enter(mut self, submit_on_enter: bool) -> Self {
         self.submit_on_enter = submit_on_enter;
@@ -97,50 +117,153 @@ impl<S> DialogOptions<S> {
     }
 }
 
-/// Renders an active [`ui_sdk::ConfirmController`] request as a modal [`rune_kit::Dialog`],
-/// pushing its scrim and panel into `overlays`.
+struct ModalHeaderSpec<S> {
+    title: String,
+    description: Option<String>,
+    pad_x: f32,
+    on_close: Option<TxHandler<S>>,
+}
+
+fn build_modal_header<S: 'static>(spec: ModalHeaderSpec<S>, kit: &Kit) -> El {
+    let mut title_col = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(text(spec.title).key("dialog-title").font(chrome::dialog_title_style(kit)).color(kit.c.text_base));
+    if let Some(desc) = spec.description {
+        title_col = title_col.child(text(desc).key("dialog-description").font(kit.ty.ui.lh(20.0)).color(kit.c.text_muted).wrap().w_full());
+    }
+    let mut header = row().key("header").w_full().px(spec.pad_x).py(16.0).gap(12.0).items_start().child(title_col);
+    if let Some(close_handler) = spec.on_close {
+        let close_btn = IconButton::new(kit.glyph.close)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Regular)
+            .label("Close")
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| close_handler(s, tx))
+            .build(kit)
+            .key("close");
+        header = header.child(close_btn);
+    }
+    header
+}
+
+fn dialog_divider(key: &'static str, kit: &Kit) -> El {
+    el().key(key).w_full().h(1.0).fill(chrome::dialog_divider(kit)).a11y_hidden()
+}
+
+fn elevate_modal_panel(panel: El, kit: &Kit) -> El {
+    let [shadow_deep, shadow_tight] = chrome::dialog_shadows(kit);
+    panel
+        .fill(chrome::dialog_surface(kit))
+        .border(1.0, chrome::dialog_border(kit))
+        .box_shadow(shadow_deep)
+        .box_shadow(shadow_tight)
+        .token_motion(kit.motion.overlay)
+}
+
+/// Renders an active [`ui_sdk::ConfirmController`] request as a modal dialog,
+/// pushing its scrim and elevated card panel into `overlays`.
 pub fn confirm_dialog<S: 'static>(controller: &ConfirmController, kit: &Kit, overlays: &mut Vec<El>) {
     let Some(req) = controller.current() else {
         return;
     };
     let snap = controller.inspect();
     let id = snap.id;
+    let default_pad = kit.metrics.dialog.map(|m| m.padding).filter(|p| p.is_finite() && *p >= 0.0).unwrap_or(DEFAULT_DIALOG_PADDING);
+    let radius = kit.metrics.dialog.map(|m| m.radius).filter(|r| r.is_finite() && *r >= 0.0).unwrap_or_else(|| kit.radius.lg.max(10.0));
 
-    let c_close = controller.clone();
+    let c_close_btn = controller.clone();
+    let c_close_modal = controller.clone();
     let c_cancel = controller.clone();
     let c_accept = controller.clone();
 
-    let cancel_btn = Button::new(req.cancel_label)
-        .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Large)
-        .on_press(move |_s: &mut S| {
-            c_cancel.cancel_with_source(ChangeSource::Mouse);
-        })
-        .build(kit)
-        .key("confirm-cancel");
+    let cancel_label = req.cancel_label;
+    let cancel_btn = render_styled_button::<S>(
+        cancel_label.clone(),
+        move |font, ink| button_label_text(cancel_label, font, ink),
+        kit,
+        ButtonVariant::Neutral,
+        ControlSize::Large,
+        false,
+        Some(Box::new(move |_s: &mut S, tx: &mut Tx| {
+            let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+            c_cancel.cancel_with_source(source);
+        })),
+    )
+    .key("confirm-cancel");
 
-    let accept_btn = Button::new(req.confirm_label)
-        .variant(ButtonVariant::Contrast)
-        .control_size(ControlSize::Large)
-        .on_press(move |_s: &mut S| {
-            c_accept.accept_with_source(ChangeSource::Mouse);
-        })
-        .build(kit)
-        .key("confirm-accept");
+    let confirm_label = req.confirm_label;
+    let accept_btn = render_styled_button::<S>(
+        confirm_label.clone(),
+        move |font, ink| button_label_text(confirm_label, font, ink),
+        kit,
+        ButtonVariant::Contrast,
+        ControlSize::Large,
+        false,
+        Some(Box::new(move |_s: &mut S, tx: &mut Tx| {
+            let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+            c_accept.accept_with_source(source);
+        })),
+    )
+    .key("confirm-accept")
+    .default_button();
 
-    let mut body = col().w_full().px(16.0).pb(16.0).gap(12.0);
+    let header = build_modal_header::<S>(
+        ModalHeaderSpec {
+            title: req.title.clone(),
+            description: req.description.clone(),
+            pad_x: default_pad,
+            on_close: Some(Box::new(move |_s: &mut S, tx: &mut Tx| {
+                let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+                c_close_btn.cancel_with_source(source);
+            })),
+        },
+        kit,
+    );
+
+    let mut panel = col()
+        .key(format!("{id}-dialog"))
+        .role("dialog")
+        .label(req.title)
+        .description(req.description.unwrap_or_default())
+        .w_full()
+        .max_w(DEFAULT_DIALOG_WIDTH)
+        .shrink()
+        .min_h(0.0)
+        .radius(radius)
+        .child(header);
+
     if let Some(confirm_note) = req.confirm {
-        body = body.child(text(confirm_note).font(kit.ty.small).color(kit.c.warning.fg));
+        panel = panel.child(dialog_divider("header-divider", kit)).child(
+            col()
+                .key("body")
+                .w_full()
+                .shrink()
+                .min_h(0.0)
+                .px(default_pad)
+                .py(16.0)
+                .child(text(confirm_note).font(kit.ty.small).color(kit.c.warning.fg)),
+        );
     }
-    body = body.child(row().w_full().gap(8.0).justify_end().child(cancel_btn).child(accept_btn));
 
-    let mut dialog = KitDialog::new(id, req.title).open(true).fit().on_close(move |_s: &mut S| {
-        c_close.cancel_with_source(ChangeSource::Mouse);
+    let footer = row().key("footer").w_full().px(default_pad).py(14.0).gap(8.0).justify_end().child(cancel_btn).child(accept_btn);
+
+    let panel = elevate_modal_panel(panel.child(dialog_divider("footer-divider", kit)).child(footer), kit).modal_tx(true, move |_s: &mut S, tx: &mut Tx| {
+        let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+        c_close_modal.cancel_with_source(source);
     });
-    if let Some(desc) = req.description {
-        dialog = dialog.description(desc);
-    }
-    dialog.child(body).build(kit, overlays);
+
+    overlays.push(
+        el().key(format!("{id}-scrim"))
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(chrome::dialog_scrim(kit))
+            .token_motion(kit.motion.overlay)
+            .a11y_hidden(),
+    );
+    overlays.push(col().key(format!("{id}-layer")).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
 }
 
 /// Renders a controlled [`ui_sdk::Dialog`] with focus trap, Escape dismiss, body content,
@@ -150,7 +273,7 @@ pub fn dialog<S: 'static>(model: &Dialog, kit: &Kit, overlays: &mut Vec<El>, con
 }
 
 /// Renders a controlled [`ui_sdk::Dialog`] with configurable width, optional hidden header,
-/// custom body padding, and Enter-to-submit behavior.
+/// custom body padding, custom scrim, and Enter-to-submit behavior.
 pub fn dialog_with_options<S: 'static>(model: &Dialog, kit: &Kit, overlays: &mut Vec<El>, options: DialogOptions<S>, content: impl FnOnce(&Kit) -> El) {
     if !model.is_open() {
         return;
@@ -162,16 +285,20 @@ pub fn dialog_with_options<S: 'static>(model: &Dialog, kit: &Kit, overlays: &mut
     let dismissible = model.is_dismissible();
     let buttons = model.buttons();
 
-    let metrics = kit.metrics.dialog.unwrap_or_else(|| DialogMetrics::kit(kit));
-    let default_pad = if metrics.padding.is_finite() && metrics.padding >= 0.0 { metrics.padding } else { 16.0 };
+    let default_pad = kit.metrics.dialog.map(|m| m.padding).filter(|p| p.is_finite() && *p >= 0.0).unwrap_or(DEFAULT_DIALOG_PADDING);
+    let radius = kit.metrics.dialog.map(|m| m.radius).filter(|r| r.is_finite() && *r >= 0.0).unwrap_or_else(|| kit.radius.lg.max(10.0));
     let width = options.max_width.filter(|w| w.is_finite() && *w > 0.0).unwrap_or(DEFAULT_DIALOG_WIDTH);
+    let scrim_color = options.scrim.unwrap_or_else(|| chrome::dialog_scrim(kit));
+    let explicit_pad = options.body_padding.filter(|p| p.is_finite() && *p >= 0.0);
+    let chrome_pad_x = explicit_pad.filter(|p| *p > 0.0).unwrap_or(default_pad);
     let custom_submit = if options.submit_on_enter { options.on_submit } else { None };
     let mark_primary_default = options.submit_on_enter && custom_submit.is_none();
 
-    let mut body = match options.body_padding.filter(|p| p.is_finite() && *p >= 0.0) {
-        Some(pad) => col().w_full().padding(pad).gap(12.0),
+    let mut body = match explicit_pad {
+        Some(0.0) => col().w_full().gap(12.0),
+        Some(pad) => col().w_full().px(pad).py(pad).gap(12.0),
         None if options.hide_header => col().w_full().padding(default_pad).gap(12.0),
-        None => col().w_full().px(default_pad).pb(default_pad).gap(12.0),
+        None => col().w_full().px(default_pad).py(16.0).gap(12.0),
     };
 
     if let Some(submit_handler) = custom_submit {
@@ -184,87 +311,100 @@ pub fn dialog_with_options<S: 'static>(model: &Dialog, kit: &Kit, overlays: &mut
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| submit_handler(s, tx)),
         );
     }
-
     body = body.child(content(kit));
 
+    let body_slot = col().key("body").w_full().shrink().min_h(0.0).child(body);
+    let mut panel = col()
+        .key(format!("{id}-dialog"))
+        .role("dialog")
+        .label(title.clone())
+        .description(description.clone().unwrap_or_default())
+        .w_full()
+        .max_w(width)
+        .shrink()
+        .min_h(0.0)
+        .radius(radius);
+
+    if !options.hide_header {
+        let close_cb: Option<TxHandler<S>> = if dismissible {
+            let m_close = model.clone();
+            Some(Box::new(move |_s: &mut S, tx: &mut Tx| {
+                let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+                m_close.close(source);
+            }))
+        } else {
+            None
+        };
+        let header = build_modal_header::<S>(
+            ModalHeaderSpec {
+                title,
+                description,
+                pad_x: chrome_pad_x,
+                on_close: close_cb,
+            },
+            kit,
+        );
+        panel = panel.child(header).child(dialog_divider("header-divider", kit));
+    }
+
+    panel = panel.child(body_slot);
+
     if !buttons.is_empty() {
-        let mut footer = row().w_full().gap(8.0).justify_end();
-        if options.body_padding == Some(0.0) {
-            footer = footer.px(default_pad).pb(default_pad);
-        }
+        let mut footer = row().key("footer").w_full().px(chrome_pad_x).py(14.0).gap(8.0).justify_end();
         let mut assigned_default = false;
         for (idx, btn_def) in buttons.into_iter().enumerate() {
             let variant = if btn_def.danger || btn_def.primary { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
-            let mut btn = Button::new(btn_def.label.clone()).variant(variant).control_size(ControlSize::Large);
-            if btn_def.disabled {
-                btn = btn.state(State::Disabled);
+            let visible_label = btn_def.label.clone();
+            let on_press: Option<TxHandler<S>> = if btn_def.disabled {
+                None
             } else {
                 let m = model.clone();
-                let label = btn_def.label;
-                btn = btn.on_press_tx(move |_s: &mut S, tx: &mut Tx| {
+                let label = btn_def.label.clone();
+                Some(Box::new(move |_s: &mut S, tx: &mut Tx| {
                     let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
                     let _ = m.press_button(&label, source);
-                });
-            }
-            let mut built = btn.build(kit).key(format!("dlg-btn-{idx}"));
+                }))
+            };
+            let mut built = render_styled_button::<S>(
+                btn_def.label,
+                move |font, ink| button_label_text(visible_label, font, ink),
+                kit,
+                variant,
+                ControlSize::Large,
+                btn_def.disabled,
+                on_press,
+            )
+            .key(format!("dlg-btn-{idx}"));
             if mark_primary_default && !assigned_default && btn_def.primary && !btn_def.disabled {
                 built = built.default_button();
                 assigned_default = true;
             }
             footer = footer.child(built);
         }
-        body = body.child(footer);
+        panel = panel.child(dialog_divider("footer-divider", kit)).child(footer);
     }
 
-    if options.hide_header {
-        let radius = if metrics.radius.is_finite() && metrics.radius >= 0.0 { metrics.radius } else { kit.radius.md };
-        let body_slot = col().key("body").w_full().shrink().min_h(0.0).child(body);
-        let panel = col()
-            .key(format!("{id}-dialog"))
-            .role("dialog")
-            .label(title)
-            .description(description.unwrap_or_default())
-            .w_full()
-            .max_w(width)
-            .shrink()
-            .min_h(0.0)
-            .radius(radius)
-            .fill(kit.c.layer_01)
-            .child(body_slot)
-            .token_motion(kit.motion.overlay);
-        let panel = kit.elevate(panel, &kit.elevation.overlay);
-        let panel = if dismissible {
-            let m_close = model.clone();
-            panel.modal_tx(true, move |_s: &mut S, tx: &mut Tx| {
-                let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
-                m_close.close(source);
-            })
-        } else {
-            panel.modal_trap()
-        };
-        overlays.push(
-            el().key(format!("{id}-scrim"))
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .fill(kit.c.scrim)
-                .token_motion(kit.motion.overlay)
-                .a11y_hidden(),
-        );
-        overlays.push(col().key(format!("{id}-layer")).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
+    let panel = elevate_modal_panel(panel, kit);
+    let panel = if dismissible {
+        let m_close = model.clone();
+        panel.modal_tx(true, move |_s: &mut S, tx: &mut Tx| {
+            let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+            m_close.close(source);
+        })
     } else {
-        let mut dlg = KitDialog::new(id, title).open(true).width(width).fit().close_disabled(!dismissible);
-        if let Some(desc) = description {
-            dlg = dlg.description(desc);
-        }
-        if dismissible {
-            let m_close = model.clone();
-            dlg = dlg.on_close(move |_s: &mut S| {
-                m_close.close(ChangeSource::Mouse);
-            });
-        }
-        dlg.child(body).build(kit, overlays);
-    }
+        panel.modal_trap()
+    };
+
+    overlays.push(
+        el().key(format!("{id}-scrim"))
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(scrim_color)
+            .token_motion(kit.motion.overlay)
+            .a11y_hidden(),
+    );
+    overlays.push(col().key(format!("{id}-layer")).absolute(0.0, 0.0).w_full().h_full().padding(16.0).center().child(panel));
 }
 
 /// Renders a [`ui_sdk::Menu`] (`MoreMenu`) using [`rune_kit::Menu`], pushing open popups into `overlays`.
@@ -280,16 +420,24 @@ pub fn menu<S: 'static>(model: &Menu, kit: &Kit, overlays: &mut Vec<El>, custom_
     let trigger_el = if let Some(custom) = custom_trigger {
         custom
     } else {
-        let mut trig = Button::new("⋯").variant(ButtonVariant::GhostMuted).control_size(ControlSize::Regular);
-        if disabled {
-            trig = trig.state(State::Disabled);
+        let on_press: Option<TxHandler<S>> = if disabled {
+            None
         } else {
             let m_trig = model.clone();
-            trig = trig.on_press(move |_s: &mut S| {
-                m_trig.toggle(ChangeSource::Mouse);
-            });
-        }
-        trig.build(kit).label(label.clone())
+            Some(Box::new(move |_s: &mut S, tx: &mut Tx| {
+                let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+                m_trig.toggle(source);
+            }))
+        };
+        render_styled_button::<S>(
+            label.clone(),
+            |font, ink| button_label_text("⋯".to_owned(), font, ink),
+            kit,
+            ButtonVariant::GhostMuted,
+            ControlSize::Regular,
+            disabled,
+            on_press,
+        )
     };
 
     let m_close = model.clone();
@@ -609,5 +757,87 @@ mod tests {
         });
         rt.frame(0.0);
         assert_eq!(rt.state.custom_submits, 1, "DialogOptions::with_on_submit must fire on Enter");
+    }
+
+    #[test]
+    fn dialog_scrim_alignment_full_bleed_dividers_and_dark_elevation() {
+        use rune::Color;
+
+        use crate::widgets::chrome;
+
+        let light = Kit::neutral(false);
+        let dark = Kit::neutral(true);
+
+        // Default scrim is subtle in light mode (0.16) and darkened in dark mode (0.52).
+        assert!((chrome::dialog_scrim(&light).a - 0.16).abs() < 0.01);
+        assert!((chrome::dialog_scrim(&dark).a - 0.52).abs() < 0.01);
+
+        // Dark modal surface is clearly lifted above dark page bg.
+        let dark_surface = chrome::dialog_surface(&dark);
+        let page_l = dark.c.page.to_oklab()[0];
+        let surface_l = dark_surface.to_oklab()[0];
+        assert!(surface_l >= page_l + 0.055, "dark modal surface (L={surface_l:.3}) must be clearly lifted above page (L={page_l:.3})");
+
+        // DialogOptions::with_scrim stores custom scrim override.
+        let custom_scrim = Color::BLACK.alpha(0.33);
+        let opts = DialogOptions::<()>::new().with_scrim(custom_scrim);
+        assert_eq!(opts.scrim(), Some(custom_scrim));
+
+        // Verify title alignment with body content and full-bleed header/footer dividers.
+        struct VisualDialogState {
+            dlg: Dialog,
+        }
+        fn view(state: &VisualDialogState, _cx: &mut Cx<VisualDialogState>) -> El {
+            let kit = Kit::neutral(true);
+            let mut overlays = Vec::new();
+            dialog::<VisualDialogState>(&state.dlg, &kit, &mut overlays, |k| {
+                text("Body line aligned with title").key("body-copy").font(k.ty.ui).color(k.c.text_base)
+            });
+            root(el().w_full().h_full().fill(kit.c.page), overlays)
+        }
+
+        let dlg = Dialog::new("craft", "Configure watch")
+            .with_description("Set target price and profile limits.")
+            .with_open(true)
+            .with_button(DialogButton::new("Cancel").closes_dialog(true))
+            .with_button(DialogButton::new("Save").primary(true).closes_dialog(true));
+
+        let mut rt = Runtime::new(VisualDialogState { dlg }, view, (720.0, 520.0), Env::new(true, 1.0));
+        rt.frame(1.0);
+
+        let Some((panel_rect, _)) = rt.presented("craft-dialog") else {
+            panic!("expected craft-dialog panel");
+        };
+        let Some((title_rect, _)) = rt.presented("dialog-title") else {
+            panic!("expected dialog-title");
+        };
+        let Some((body_rect, _)) = rt.presented("body-copy") else {
+            panic!("expected body-copy");
+        };
+        let Some((hdr_div_rect, _)) = rt.presented("header-divider") else {
+            panic!("expected header-divider");
+        };
+        let Some((ftr_div_rect, _)) = rt.presented("footer-divider") else {
+            panic!("expected footer-divider");
+        };
+
+        assert!(
+            (title_rect[0] - body_rect[0]).abs() < 0.5,
+            "dialog title x ({}) must align with body content x ({})",
+            title_rect[0],
+            body_rect[0]
+        );
+        assert!(
+            (hdr_div_rect[2] - panel_rect[2]).abs() <= 2.5,
+            "header divider width ({}) must run full-bleed across dialog card width ({})",
+            hdr_div_rect[2],
+            panel_rect[2]
+        );
+        assert!(
+            (ftr_div_rect[2] - panel_rect[2]).abs() <= 2.5,
+            "footer divider width ({}) must run full-bleed across dialog card width ({})",
+            ftr_div_rect[2],
+            panel_rect[2]
+        );
     }
 }

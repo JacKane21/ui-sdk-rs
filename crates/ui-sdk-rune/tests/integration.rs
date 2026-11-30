@@ -14,10 +14,10 @@ use ui_sdk::{
     ToggleGroup, ToggleOption, VirtualList, WorkAction, allow_all,
 };
 use ui_sdk_rune::{
-    ButtonModel, CaptureOptions, CheckboxModel, DialogOptions, OffscreenCapturer, PasswordFieldModel, RuneAgentBridge, RuneBridgeError, TextFieldModel, TextInputOptions, ToggleChipsLook,
-    UiThreadDispatcher, autocomplete, button, button_with_text, checkbox, collapsible, confirm_dialog, dialog, dialog_with_options, field, menu, meter, number_input, otp_input, password_input,
-    password_input_with_options, popover, progress, radio_group, render_view_png, scroll_area, segmented_control, select, separator, switch, tabs, text_input, text_input_with_options, toast_region,
-    toggle_chips, tooltip, virtual_list, work_button, work_button_with_text,
+    ButtonModel, CaptureOptions, CheckboxModel, DialogOptions, OffscreenCapturer, PasswordFieldModel, RuneAgentBridge, RuneBridgeError, SegmentedOptions, TextFieldModel, TextInputOptions,
+    ToggleChipsLook, UiThreadDispatcher, autocomplete, button, button_with_text, checkbox, collapsible, confirm_dialog, dialog, dialog_with_options, field, menu, meter, number_input, otp_input,
+    password_input, password_input_with_options, popover, progress, radio_group, render_view_png, scroll_area, segmented_control, segmented_control_with_options, select, separator, switch, tabs,
+    text_input, text_input_with_options, toast_region, toggle_chips, tooltip, virtual_list, work_button, work_button_with_text,
 };
 
 #[derive(Clone)]
@@ -651,4 +651,195 @@ async fn ergonomic_widget_options_render_and_preserve_agent_semantics() {
 
     let png = render_view_png(state, ergonomics_view, CaptureOptions::new(640, 420).with_dark(true)).expect("render ergonomic widgets PNG");
     decode_png_and_assert_non_blank(&png, 640, 420);
+}
+
+#[derive(Clone)]
+struct VisualCraftState {
+    dark: bool,
+    open_dialog: bool,
+    primary_enabled: ButtonModel,
+    primary_disabled: ButtonModel,
+    secondary_btn: ButtonModel,
+    outline_btn: ButtonModel,
+    ghost_btn: ButtonModel,
+    sw_off: Switch,
+    sw_on: Switch,
+    seg_inline: SegmentedControl,
+    seg_full: SegmentedControl,
+    price: TextFieldModel,
+    price_edit: TextEdit,
+    qty: TextFieldModel,
+    qty_edit: TextEdit,
+    store: Select,
+    modal: Dialog,
+}
+
+fn visual_craft_view(state: &VisualCraftState, _cx: &mut Cx<VisualCraftState>) -> El {
+    let mut kit = Kit::neutral(state.dark);
+    // Simulate a green-accented app theme to exercise primary flat/disabled & neutral secondary guarantees.
+    kit.c.bg_accent = rune::oklch(if state.dark { 0.66 } else { 0.56 }, 0.16, 150.0);
+    kit.c.bg_contrast = kit.c.bg_accent;
+    kit.c.text_contrast = rune::Color::WHITE;
+
+    let mut overlays = Vec::new();
+    let page = col()
+        .w_full()
+        .h_full()
+        .fill(kit.c.page)
+        .padding(24.0)
+        .gap(16.0)
+        .child(text("Visual Craft Showcase").font(kit.ty.body_medium).color(kit.c.text_base))
+        .child(
+            row()
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(button::<VisualCraftState>(&state.primary_enabled, &kit, ButtonVariant::Contrast))
+                .child(button::<VisualCraftState>(&state.primary_disabled, &kit, ButtonVariant::Contrast))
+                .child(button::<VisualCraftState>(&state.secondary_btn, &kit, ButtonVariant::Neutral))
+                .child(button::<VisualCraftState>(&state.outline_btn, &kit, ButtonVariant::Outline))
+                .child(button::<VisualCraftState>(&state.ghost_btn, &kit, ButtonVariant::Ghost)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(24.0)
+                .center_y()
+                .child(switch::<VisualCraftState>(&state.sw_off, &kit))
+                .child(switch::<VisualCraftState>(&state.sw_on, &kit))
+                .child(segmented_control_with_options::<VisualCraftState>(
+                    &state.seg_inline,
+                    &kit,
+                    SegmentedOptions::new().with_hide_label(true),
+                )),
+        )
+        .child(segmented_control_with_options::<VisualCraftState>(
+            &state.seg_full,
+            &kit,
+            SegmentedOptions::new().with_hide_label(true).with_full_width(true),
+        ))
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(text_input_with_options(
+                    &state.price,
+                    &state.price_edit,
+                    &kit,
+                    TextInputOptions::new().with_prefix("$").with_suffix("USD"),
+                    |s: &mut VisualCraftState| &mut s.price_edit,
+                ))
+                .child(text_input(&state.qty, &state.qty_edit, &kit, |s: &mut VisualCraftState| &mut s.qty_edit))
+                .child(select::<VisualCraftState>(&state.store, &kit, &mut overlays)),
+        );
+
+    if state.open_dialog {
+        dialog::<VisualCraftState>(&state.modal, &kit, &mut overlays, |k| {
+            col()
+                .w_full()
+                .gap(12.0)
+                .child(text("Adjust target price and delivery mode before saving.").font(k.ty.ui).color(k.c.text_muted))
+                .child(segmented_control_with_options::<VisualCraftState>(
+                    &state.seg_full,
+                    k,
+                    SegmentedOptions::new().with_hide_label(true).with_full_width(true),
+                ))
+                .child(text_input_with_options(
+                    &state.price,
+                    &state.price_edit,
+                    k,
+                    TextInputOptions::new().with_prefix("$"),
+                    |s: &mut VisualCraftState| &mut s.price_edit,
+                ))
+        });
+    }
+
+    root(page, overlays)
+}
+
+fn decode_rgba(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let decoder = png::Decoder::new(Cursor::new(png_bytes));
+    let mut reader = decoder.read_info().expect("valid PNG header");
+    let mut buf = vec![0u8; reader.output_buffer_size().expect("PNG buffer size")];
+    let info = reader.next_frame(&mut buf).expect("decode PNG frame");
+    buf.truncate(info.buffer_size());
+    (info.width, info.height, buf)
+}
+
+#[test]
+fn visual_craft_light_and_dark_controls_and_dialogs_render_cleanly() {
+    let make_state = |dark: bool, open_dialog: bool| VisualCraftState {
+        dark,
+        open_dialog,
+        primary_enabled: ButtonModel::new("btn-primary", "Save changes"),
+        primary_disabled: ButtonModel::new("btn-primary-dis", "Save disabled").with_disabled(true),
+        secondary_btn: ButtonModel::new("btn-secondary", "Secondary"),
+        outline_btn: ButtonModel::new("btn-outline", "Outline"),
+        ghost_btn: ButtonModel::new("btn-ghost", "Ghost"),
+        sw_off: Switch::new("sw-off", "Auto-buy OFF", false),
+        sw_on: Switch::new("sw-on", "Auto-buy ON", true),
+        seg_inline: SegmentedControl::new(
+            "seg-inline",
+            "Theme",
+            vec![OptionItem::new("light", "Light"), OptionItem::new("dark", "Dark")],
+            Some(if dark { "dark" } else { "light" }.to_owned()),
+        ),
+        seg_full: SegmentedControl::new(
+            "seg-full",
+            "Delivery",
+            vec![OptionItem::new("any", "Any"), OptionItem::new("ship", "Shipping"), OptionItem::new("pickup", "Pickup")],
+            Some("ship".to_owned()),
+        ),
+        price: TextFieldModel::new("price", "Target price").with_value("249.99"),
+        price_edit: TextEdit::new("249.99"),
+        qty: TextFieldModel::new("qty", "Max quantity").with_value("3"),
+        qty_edit: TextEdit::new("3"),
+        store: Select::new(
+            "store",
+            "Retailer",
+            vec![OptionItem::new("amazon", "Amazon"), OptionItem::new("bestbuy", "Best Buy"), OptionItem::new("walmart", "Walmart")],
+        )
+        .with_value(Some("amazon".to_owned())),
+        modal: Dialog::new("edit-watch", "Edit watch target")
+            .with_description("Changes apply to all active profiles immediately.")
+            .with_open(open_dialog)
+            .with_button(DialogButton::new("Cancel").closes_dialog(true))
+            .with_button(DialogButton::new("Disabled Save").primary(true).disabled(true))
+            .with_button(DialogButton::new("Save").primary(true).closes_dialog(true)),
+    };
+
+    let mut capturer = OffscreenCapturer::new().expect("offscreen capturer");
+    let cases = [
+        ("light_controls.png", false, false),
+        ("dark_controls.png", true, false),
+        ("light_dialog.png", false, true),
+        ("dark_dialog.png", true, true),
+    ];
+
+    let mut rendered = Vec::new();
+    for (filename, dark, open_dialog) in cases {
+        let png = capturer
+            .capture_view(make_state(dark, open_dialog), visual_craft_view, CaptureOptions::new(760, 480).with_dark(dark))
+            .expect("capture showcase PNG");
+        decode_png_and_assert_non_blank(&png, 760, 480);
+        rendered.push((filename, png));
+    }
+
+    // Verify dark dialog center pixel is distinctly brighter than its dark scrim corner pixel.
+    let (w, h, dark_dlg_rgba) = decode_rgba(&rendered[3].1);
+    let corner_idx = ((10 * w + 10) * 4) as usize;
+    let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+    let corner_luma = u16::from(dark_dlg_rgba[corner_idx]) + u16::from(dark_dlg_rgba[corner_idx + 1]) + u16::from(dark_dlg_rgba[corner_idx + 2]);
+    let center_luma = u16::from(dark_dlg_rgba[center_idx]) + u16::from(dark_dlg_rgba[center_idx + 1]) + u16::from(dark_dlg_rgba[center_idx + 2]);
+    assert!(
+        center_luma > corner_luma + 30,
+        "dark modal surface (luma sum {center_luma}) must be unmistakably lifted above dimmed dark backdrop (luma sum {corner_luma})"
+    );
+
+    // Verify light scrim stays light and airy (corner luma > 180 per channel on light page).
+    let (lw, _lh, light_dlg_rgba) = decode_rgba(&rendered[2].1);
+    let light_corner_idx = ((10 * lw + 10) * 4) as usize;
+    let light_r = light_dlg_rgba[light_corner_idx];
+    assert!(light_r >= 180, "light modal scrim must remain airy rather than murky dark grey (corner R={light_r})");
 }

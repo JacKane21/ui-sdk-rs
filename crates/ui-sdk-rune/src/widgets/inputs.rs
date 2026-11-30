@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Field, FieldMetrics, Kit, State, TextInput as KitTextInput};
+use rune_kit::{ButtonVariant, ControlSize, Field, FieldMetrics, Kit, State, TextInput as KitTextInput};
 use serde_json::Value;
 use ui_sdk::{AgentPolicy, ChangeSource, ComponentAdapter, ComponentHandle, ComponentKind, ComponentRef, ComponentSnapshot, NumberInput, OtpInput, Registry, SdkError};
 
 use super::Binding;
+use super::chrome::{self, InputShellSpec, TxHandler, button_label_text, render_styled_button};
 
 /// Wraps a control in a labelled form field with optional description and inline error text.
 #[must_use]
@@ -19,11 +20,18 @@ pub fn field(label: impl Into<String>, description: Option<&str>, error: Option<
     {
         f = f.prefix(desc);
     }
-    let built = f.build(kit);
+    let built = f.build(kit).shrink().min_w(0.0);
     if let Some(err) = error
         && !err.is_empty()
     {
-        col().w_full().gap(4.0).items_start().child(built).child(text(err.to_owned()).font(kit.ty.small).color(kit.c.danger.fg))
+        col()
+            .w_full()
+            .shrink()
+            .min_w(0.0)
+            .gap(4.0)
+            .items_start()
+            .child(built)
+            .child(text(err.to_owned()).font(kit.ty.small).color(kit.c.danger.fg))
     } else {
         built
     }
@@ -528,56 +536,36 @@ fn render_text_input<S: 'static>(
         }
     }
 
-    let control = if let Some(pfx) = prefix {
-        let metrics = kit.metrics.field.unwrap_or_else(|| FieldMetrics::kit(kit));
-        let style = kit.ty.ui_compact;
-        let height = metrics.height.max(style.line_px() + 12.0);
-        let focused = edit.focused && !disabled;
-        let red_prefix = invalid && !disabled && kit.invalid_text;
+    let metrics = kit.metrics.field.unwrap_or_else(|| FieldMetrics::kit(kit));
+    let style = kit.ty.ui_compact;
+    let height = metrics.height.max(style.line_px() + 12.0);
+    let focused = edit.focused && !disabled;
+    let red_prefix = invalid && !disabled && kit.invalid_text;
+
+    let prefix_el = prefix.map(|pfx| {
         let prefix_color = if red_prefix { kit.c.danger.fg } else { kit.c.text_muted };
-        let mut prefix_el = text(pfx).key("prefix").font(style).color(prefix_color).a11y_hidden();
+        let mut el_pfx = text(pfx).key("prefix").font(style).color(prefix_color).a11y_hidden();
         if disabled {
-            prefix_el = prefix_el.layer_opacity(0.5);
+            el_pfx = el_pfx.layer_opacity(0.5);
         }
-        let inner = el().grow(1.0).shrink().min_w(0.0).child(input.plain().height(height).build(kit));
-
-        let mut shell = row()
-            .key("adorned-input")
-            .role("textbox")
-            .w_full()
-            .h(height)
-            .pl(metrics.padding_x)
-            .center_y()
-            .radius(metrics.radius)
-            .fill(kit.c.bg_base)
-            .token_motion(kit.motion.control)
-            .child(prefix_el)
-            .child(inner);
-
-        if disabled {
-            kit.elevate(shell, kit.elevation.input())
-        } else {
-            if !invalid && !focused {
-                shell = shell.hover(kit.c.hover);
-            }
-            if let Some(highlight) = kit.forced {
-                let bordered = if invalid {
-                    shell.border(2.0, kit.c.text_base).border_dash(4.0, 3.0)
-                } else {
-                    shell.border(1.0, kit.c.text_base)
-                };
-                if focused { bordered.outline(2.0, 2.0, highlight) } else { bordered }
-            } else if invalid {
-                shell.outline(metrics.focus_width, metrics.focus_offset, kit.c.danger.fg)
-            } else if focused {
-                shell.outline(metrics.focus_width, metrics.focus_offset, kit.c.border_focus)
-            } else {
-                kit.elevate(shell, kit.elevation.input())
-            }
-        }
-    } else {
-        input.build(kit)
-    };
+        el_pfx
+    });
+    let shell_key = if prefix_el.is_some() { "adorned-input" } else { "input-shell" };
+    let inner = input.plain().height(height).build(kit);
+    let control = chrome::wrap_input_shell(
+        InputShellSpec {
+            key: shell_key,
+            height,
+            radius: metrics.radius,
+            padding_x: metrics.padding_x,
+            focused,
+            invalid,
+            disabled,
+        },
+        inner,
+        prefix_el,
+        kit,
+    );
 
     field(label, description.as_deref(), error.as_deref(), control, kit).key(id)
 }
@@ -597,12 +585,14 @@ pub fn otp_input<S: 'static>(model: &OtpInput, kit: &Kit) -> El {
     let mut cells = row().gap(8.0).center_y();
     for (idx, digit) in slots.iter().enumerate() {
         let active = !disabled && idx == cursor;
-        let border_color = if error.is_some() {
+        let border_color = if disabled {
+            chrome::input_disabled_border(kit)
+        } else if error.is_some() {
             kit.c.danger.fg
         } else if active {
             kit.c.border_focus
         } else {
-            kit.c.border_base
+            chrome::input_border(kit)
         };
         let display = if digit.is_some() { "•" } else { "" };
         let m_click = model.clone();
@@ -611,7 +601,7 @@ pub fn otp_input<S: 'static>(model: &OtpInput, kit: &Kit) -> El {
             .size(36.0, 40.0)
             .center()
             .radius(kit.radius.md)
-            .fill(if disabled { kit.c.surface_disabled } else { kit.c.bg_base })
+            .fill(if disabled { chrome::input_disabled_surface(kit) } else { chrome::input_surface(kit) })
             .border(if active { 1.5 } else { 1.0 }, border_color)
             .child(text(display).font(kit.ty.mono).color(kit.c.text_base));
         if !disabled {
@@ -669,25 +659,45 @@ pub fn number_input<S: 'static>(model: &NumberInput, kit: &Kit) -> El {
     let at_min = disabled || min.is_some_and(|lo| val.is_some_and(|v| v <= lo));
     let at_max = disabled || max.is_some_and(|hi| val.is_some_and(|v| v >= hi));
 
-    let m_dec = model.clone();
-    let mut dec_btn = Button::new("−").variant(ButtonVariant::Outline).control_size(ControlSize::Regular);
-    if at_min {
-        dec_btn = dec_btn.state(State::Disabled);
+    let dec_on_press: Option<TxHandler<S>> = if at_min {
+        None
     } else {
-        dec_btn = dec_btn.on_press(move |_s: &mut S| {
-            let _ = m_dec.decrement(ChangeSource::Mouse);
-        });
-    }
+        let m_dec = model.clone();
+        Some(Box::new(move |_s: &mut S, tx: &mut Tx| {
+            let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+            let _ = m_dec.decrement(source);
+        }))
+    };
+    let dec_btn = render_styled_button::<S>(
+        "Decrement".to_owned(),
+        |font, ink| button_label_text("−".to_owned(), font, ink),
+        kit,
+        ButtonVariant::Outline,
+        ControlSize::Regular,
+        at_min,
+        dec_on_press,
+    )
+    .key("dec");
 
-    let m_inc = model.clone();
-    let mut inc_btn = Button::new("+").variant(ButtonVariant::Outline).control_size(ControlSize::Regular);
-    if at_max {
-        inc_btn = inc_btn.state(State::Disabled);
+    let inc_on_press: Option<TxHandler<S>> = if at_max {
+        None
     } else {
-        inc_btn = inc_btn.on_press(move |_s: &mut S| {
-            let _ = m_inc.increment(ChangeSource::Mouse);
-        });
-    }
+        let m_inc = model.clone();
+        Some(Box::new(move |_s: &mut S, tx: &mut Tx| {
+            let source = if tx.by_keys() { ChangeSource::Keyboard } else { ChangeSource::Mouse };
+            let _ = m_inc.increment(source);
+        }))
+    };
+    let inc_btn = render_styled_button::<S>(
+        "Increment".to_owned(),
+        |font, ink| button_label_text("+".to_owned(), font, ink),
+        kit,
+        ButtonVariant::Outline,
+        ControlSize::Regular,
+        at_max,
+        inc_on_press,
+    )
+    .key("inc");
 
     let formatted = val.map_or_else(
         || "—".to_owned(),
@@ -704,8 +714,8 @@ pub fn number_input<S: 'static>(model: &NumberInput, kit: &Kit) -> El {
         .px(10.0)
         .center()
         .radius(kit.radius.md)
-        .fill(if disabled { kit.c.surface_disabled } else { kit.c.bg_base })
-        .border(1.0, kit.c.border_base)
+        .fill(if disabled { chrome::input_disabled_surface(kit) } else { chrome::input_surface(kit) })
+        .border(1.0, if disabled { chrome::input_disabled_border(kit) } else { chrome::input_border(kit) })
         .focusable(!disabled)
         .disabled(disabled)
         .child(text(formatted).font(kit.ty.mono).color(kit.c.text_base));
@@ -728,7 +738,7 @@ pub fn number_input<S: 'static>(model: &NumberInput, kit: &Kit) -> El {
         });
     }
 
-    let control = row().gap(6.0).center_y().child(dec_btn.build(kit).key("dec")).child(readout).child(inc_btn.build(kit).key("inc"));
+    let control = row().gap(6.0).center_y().child(dec_btn).child(readout).child(inc_btn);
 
     field(label, None, snap.error.as_deref(), control, kit).key(id)
 }
@@ -847,5 +857,73 @@ mod tests {
         });
         rt.frame(0.0);
         assert_eq!(rt.state.secret_submits, 1);
+    }
+
+    #[test]
+    fn dark_inputs_and_prefixed_fields_stay_bordered_without_flex_right_clipping() {
+        use rune::row;
+
+        use crate::widgets::chrome;
+
+        let dark = Kit::neutral(true);
+        assert!(chrome::input_border(&dark).a >= 0.16, "dark input border must be clearly visible");
+
+        struct FlexRowState {
+            left: TextFieldModel,
+            left_edit: TextEdit,
+            right: TextFieldModel,
+            right_edit: TextEdit,
+        }
+
+        fn flex_view(state: &FlexRowState, _cx: &mut Cx<FlexRowState>) -> El {
+            let kit = Kit::neutral(true);
+            row()
+                .key("flex-row")
+                .w(360.0)
+                .gap(12.0)
+                .child(text_input_with_options(
+                    &state.left,
+                    &state.left_edit,
+                    &kit,
+                    TextInputOptions::new().with_prefix("$"),
+                    |s: &mut FlexRowState| &mut s.left_edit,
+                ))
+                .child(text_input_with_options(
+                    &state.right,
+                    &state.right_edit,
+                    &kit,
+                    TextInputOptions::new().with_suffix("qty"),
+                    |s: &mut FlexRowState| &mut s.right_edit,
+                ))
+        }
+
+        let state = FlexRowState {
+            left: TextFieldModel::new("flex-left", "Price").with_value("499.00"),
+            left_edit: TextEdit::new("499.00"),
+            right: TextFieldModel::new("flex-right", "Limit").with_value("4"),
+            right_edit: TextEdit::new("4"),
+        };
+
+        let mut rt = Runtime::new(state, flex_view, (420.0, 160.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        let Some((row_rect, _)) = rt.presented("flex-row") else {
+            panic!("expected flex-row");
+        };
+        let Some((adorned_rect, _)) = rt.presented("adorned-input") else {
+            panic!("expected adorned-input");
+        };
+        let Some((shell_rect, _)) = rt.presented("input-shell") else {
+            panic!("expected input-shell");
+        };
+
+        assert!(
+            adorned_rect[0] + adorned_rect[2] <= row_rect[0] + row_rect[2] + 0.5,
+            "prefixed input must not overflow flex row right edge: adorned={adorned_rect:?}, row={row_rect:?}"
+        );
+        assert!(
+            shell_rect[0] + shell_rect[2] <= row_rect[0] + row_rect[2] + 0.5,
+            "plain input must not overflow flex row right edge: shell={shell_rect:?}, row={row_rect:?}"
+        );
     }
 }
